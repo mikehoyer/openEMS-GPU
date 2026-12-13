@@ -747,17 +747,33 @@ const float* gpu_gather_result(const gpu_gather* g);
 
 struct gpu_fd_dump
 {
-	int field;				// 0: E (from volt), 1: H (from curr)
+	int field;				// 0: E (volt), 1: H (curr), 2: J (volt*kappa), 3: D (volt*epsR), 4: B (curr*mueR), 5: rotH (curr)
 	int interp;				// 0 none, 1 node, 2 cell (Engine_Interface_Base::InterpolationType)
 	unsigned num[3];		// dump lines per axis
 	const unsigned* pos[3];	// their grid lines (ProcessFields::posLines), num[n] each
 	// per grid line along axis n (the grid's nx, ny, nz entries each): the
-	// edge length (Operator::GetEdgeLength, the dual one for H) and the
+	// edge length (Operator::GetEdgeLength, the dual one for H/B) and the
 	// two-tap weights (gpu_fd_weights)
 	const double* len[3];
 	const double* wa[3];
 	const double* wb[3];
+	const double* nw[3];	// node widths (Operator::GetNodeWidth, primary) for rotH (field == 5); NULL otherwise
+	unsigned mat_start[3];	// bounding box of packed material array (field == 2, 3, 4)
+	unsigned mat_num[3];
+	const float* mat;		// packed [3][mat_num[0]][mat_num[1]][mat_num[2]] material values (NULL -> 0)
 	unsigned freqs;			// frequencies
+
+	gpu_fd_dump()
+		: field(0), interp(0), mat(NULL), freqs(0)
+	{
+		for (int n = 0; n < 3; ++n)
+		{
+			num[n] = 0;
+			pos[n] = NULL;
+			len[n] = wa[n] = wb[n] = nw[n] = NULL;
+			mat_start[n] = mat_num[n] = 0;
+		}
+	}
 };
 
 // The weights of the two-tap programs for nlines grid lines along an axis,

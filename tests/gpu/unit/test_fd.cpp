@@ -689,8 +689,8 @@ static void check_rejects()
 	CHECK(ok && gpu_fd_values(ok) == 24 && gpu_fd_device_bytes(ok) == gpu_fd_bytes_needed(g, d), "a valid small dump");
 	gpu_fd_destroy(ok);
 	gpu_fd_dump bad = d;
-	bad.field = 2;
-	CHECK(!gpu_fd_create(g, bad, 0), "field 2 is rejected");
+	bad.field = 6;
+	CHECK(!gpu_fd_create(g, bad, 0), "field 6 is rejected");
 	bad = d;
 	bad.interp = 3;
 	CHECK(!gpu_fd_create(g, bad, 0), "interpolation 3 is rejected");

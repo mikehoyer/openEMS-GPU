@@ -18,6 +18,7 @@
 #include "processfields_fd_gpu.h"
 #include "engine_gpu.h"
 #include "engine_interface_gpu.h"
+#include "FDTD/operator.h"
 #include "Common/operator_base.h"
 #include "tools/global.h"
 
@@ -81,7 +82,8 @@ std::string ProcessFieldsFD_GPU::HostPathReason() const
 		return "not run by the GPU engine";
 	if (m_Eng_GPU->GetFDMode() == Engine_GPU::FD_HOST)
 		return "OPENEMS_GPU_FD=host";
-	if ((m_DumpType != E_FIELD_DUMP) && (m_DumpType != H_FIELD_DUMP))
+	if ((m_DumpType != E_FIELD_DUMP) && (m_DumpType != H_FIELD_DUMP) && (m_DumpType != J_FIELD_DUMP)
+		&& (m_DumpType != D_FIELD_DUMP) && (m_DumpType != B_FIELD_DUMP) && (m_DumpType != ROTH_FIELD_DUMP))
 		return "a " + GetFieldNameByType(m_DumpType) + " dump";
 	if (m_SampleType == SUBSAMPLE)
 		return "a sub-sampled box";
@@ -105,13 +107,27 @@ bool ProcessFieldsFD_GPU::SetupDevice(std::string& err)
 {
 	const gpu_core_grid& g = m_Eng_GPU->GetGrid();
 	const unsigned lines[3] = {g.nx, g.ny, g.nz};
-	const int field = (m_DumpType == H_FIELD_DUMP) ? 1 : 0;
+	int field = 0;
+	switch (m_DumpType)
+	{
+	case E_FIELD_DUMP:    field = 0; break;
+	case H_FIELD_DUMP:    field = 1; break;
+	case J_FIELD_DUMP:    field = 2; break;
+	case D_FIELD_DUMP:    field = 3; break;
+	case B_FIELD_DUMP:    field = 4; break;
+	case ROTH_FIELD_DUMP: field = 5; break;
+	default:
+		err = "unsupported dump type";
+		return false;
+	}
+	const bool is_dual = (field == 1 || field == 4);
 
 	// Edge lengths per grid line, from the operator as the interface reads
 	// them (a cartesian edge length depends on the position along its own
 	// axis only), and the two-tap weights from them.
-	std::vector<double> len[3], wa[3], wb[3];
+	std::vector<double> len[3], wa[3], wb[3], nw[3];
 	gpu_fd_dump d;
+	const Operator* op_fdtd = dynamic_cast<const Operator*>(Op);
 	for (int n = 0; n < 3; ++n)
 	{
 		if (Op->GetNumberOfLines(n, true) != lines[n])
@@ -122,22 +138,62 @@ bool ProcessFieldsFD_GPU::SetupDevice(std::string& err)
 		len[n].resize(lines[n]);
 		wa[n].resize(lines[n]);
 		wb[n].resize(lines[n]);
+		if (field == 5)
+			nw[n].resize(lines[n]);
 		for (unsigned p = 0; p < lines[n]; ++p)
 		{
 			unsigned pos[3] = {0, 0, 0};
 			pos[n] = p;
-			len[n][p] = Op->GetEdgeLength(n, pos, field == 1);
+			len[n][p] = Op->GetEdgeLength(n, pos, is_dual);
+			if (field == 5)
+				nw[n][p] = op_fdtd ? op_fdtd->GetNodeWidth(n, pos, false) : Op->GetEdgeLength(n, pos, false);
 		}
-		gpu_fd_weights(field, lines[n], len[n].data(), wa[n].data(), wb[n].data());
+		gpu_fd_weights(is_dual ? 1 : 0, lines[n], len[n].data(), wa[n].data(), wb[n].data());
 		d.num[n] = numLines[n];
 		d.pos[n] = posLines[n];
 		d.len[n] = len[n].data();
 		d.wa[n] = wa[n].data();
 		d.wb[n] = wb[n].data();
+		d.nw[n] = (field == 5) ? nw[n].data() : NULL;
 	}
 	d.field = field;
 	d.interp = (int)m_Eng_Interface->GetInterpolationType();
 	d.freqs = (unsigned)m_FD_Samples.size();
+
+	// Pack material sub-box (with 1-cell interpolation halo) for J, D, B.
+	std::vector<float> mat_buf;
+	if (field >= 2 && field <= 4 && op_fdtd)
+	{
+		// Operator::GetDiscMaterial type: 0 = epsR (D), 1 = kappa (J), 2 = mueR (B).
+		const int mat_type = (field == 2) ? 1 : (field == 3 ? 0 : 2);
+		unsigned lo[3], hi[3];
+		for (int n = 0; n < 3; ++n)
+		{
+			unsigned mn = lines[n] - 1, mx = 0;
+			for (unsigned k = 0; k < numLines[n]; ++k)
+			{
+				if (posLines[n][k] < mn) mn = posLines[n][k];
+				if (posLines[n][k] > mx) mx = posLines[n][k];
+			}
+			lo[n] = (mn > 0) ? (mn - 1) : 0;
+			hi[n] = (mx + 1 < lines[n]) ? (mx + 1) : (lines[n] - 1);
+			d.mat_start[n] = lo[n];
+			d.mat_num[n] = hi[n] - lo[n] + 1;
+		}
+		const size_t mc = (size_t)d.mat_num[0] * d.mat_num[1] * d.mat_num[2];
+		mat_buf.resize(3 * mc);
+		for (unsigned n = 0; n < 3; ++n)
+			for (unsigned i = 0; i < d.mat_num[0]; ++i)
+				for (unsigned j = 0; j < d.mat_num[1]; ++j)
+					for (unsigned k = 0; k < d.mat_num[2]; ++k)
+					{
+						unsigned pos[3] = {lo[0] + i, lo[1] + j, lo[2] + k};
+						mat_buf[((size_t)n * d.mat_num[0] + i) * d.mat_num[1] * d.mat_num[2]
+								+ (size_t)j * d.mat_num[2] + k] =
+							(float)op_fdtd->GetDiscMaterial(mat_type, (int)n, pos);
+					}
+		d.mat = mat_buf.data();
+	}
 
 	if (!gpu_set_device(m_Eng_GPU->GetDevice()))
 	{
@@ -251,7 +307,9 @@ int ProcessFieldsFD_GPU::Process()
 		if (time_it)
 			CollectTiming();
 		gpu_stream_t s = m_Eng_GPU->GetStream();
-		const float* field = (m_DumpType == H_FIELD_DUMP) ? m_Eng_GPU->GetDeviceCurr() : m_Eng_GPU->GetDeviceVolt();
+		const bool reads_curr = (m_DumpType == H_FIELD_DUMP || m_DumpType == B_FIELD_DUMP
+								 || m_DumpType == ROTH_FIELD_DUMP);
+		const float* field = reads_curr ? m_Eng_GPU->GetDeviceCurr() : m_Eng_GPU->GetDeviceVolt();
 		bool ok = gpu_set_device(m_Eng_GPU->GetDevice());
 		if (ok && time_it)
 			ok = gpu_event_record(m_ev[0], s);

@@ -51,25 +51,60 @@ struct fd_geom
 	unsigned tlen[3];		// offsets of the edge lengths in the table
 	unsigned twa[3];		// ... of the weights wa
 	unsigned twb[3];		// ... of the weights wb
+	unsigned tnw[3];		// ... of node widths nw (for rotH, field == 5)
+	unsigned mat_start[3];	// material sub-box origin
+	unsigned mat_num[3];	// material sub-box extent
+	size_t mat_comp;		// mat_num[0]*mat_num[1]*mat_num[2]
 };
 
-// GetRawField / GetRawDualField of type 0: the field value over the edge
-// length, or 0 for an edge of length 0.
-__device__ inline double fd_raw(const float* __restrict__ f, const fd_geom& g, const double* __restrict__ len,
-								unsigned n, const unsigned* q)
+// Raw value evaluator matching Engine_Interface_FDTD::GetRawField / GetRawDualField:
+//   FIELD 0 (E):    V / len
+//   FIELD 1 (H):    I / dual_len
+//   FIELD 2 (J):    V * kappa / len
+//   FIELD 3 (D):    V * epsR / len
+//   FIELD 4 (B):    I * mueR / dual_len
+//   FIELD 5 (rotH): curl(I) / (nw[nP] * nw[nPP])
+template <int FIELD>
+__device__ inline double fd_raw_val(const float* __restrict__ field_all, const float* __restrict__ mat,
+									const fd_geom& g, const double* __restrict__ tab, unsigned n, const unsigned* q)
 {
-	const double delta = len[q[n]];
+	const size_t idx = q[0] * g.stride[0] + q[1] * g.stride[1] + q[2];
+	if (FIELD == 5)
+	{
+		const unsigned nP = (n + 1) % 3, nPP = (n + 2) % 3;
+		const size_t step[3] = {g.stride[0], g.stride[1], 1};
+		const float* __restrict__ fp = field_all + nP * g.comp;
+		const float* __restrict__ fpp = field_all + nPP * g.comp;
+		const double area = tab[g.tnw[nP] + q[nP]] * tab[g.tnw[nPP] + q[nPP]];
+		double value = (double)fpp[idx];
+		value -= (double)fp[idx];
+		if (q[nPP] > 0)
+			value += (double)fp[idx - step[nPP]];
+		if (q[nP] > 0)
+			value -= (double)fpp[idx - step[nP]];
+		return value / area;
+	}
+	const double delta = tab[g.tlen[n] + q[n]];
 	if (delta == 0)
 		return 0.0;
-	return (double)f[q[0] * g.stride[0] + q[1] * g.stride[1] + q[2]] / delta;
+	const double value = (double)field_all[n * g.comp + idx];
+	if (FIELD == 0 || FIELD == 1)
+		return value / delta;
+	if (!mat)
+		return 0.0;
+	const size_t mi = ((size_t)n * g.mat_num[0] + (q[0] - g.mat_start[0])) * g.mat_num[1] + (q[1] - g.mat_start[1]);
+	const float mval = mat[mi * g.mat_num[2] + (q[2] - g.mat_start[2])];
+	return value * (double)mval / delta;
 }
 
 // One thread per dump value (n, a, b, c): td = (float) the interpolated
 // field at grid position (pos0[a], pos1[b], pos2[c]).
+// Primary fields (E=0, J=2, D=3, rotH=5) use primary interpolation;
+// Dual fields (H=1, B=4) use dual interpolation.
 template <int FIELD, int INTERP>
 __global__ void __launch_bounds__(FD_BLOCK)
 k_fd_eval(fd_geom g, const unsigned* __restrict__ pos, const double* __restrict__ tab,
-		  const float* __restrict__ field, float* __restrict__ td)
+		  const float* __restrict__ field, const float* __restrict__ mat, float* __restrict__ td)
 {
 	const size_t o = (size_t)blockIdx.x * FD_BLOCK + threadIdx.x;
 	if (o >= g.count)
@@ -111,76 +146,75 @@ k_fd_eval(fd_geom g, const unsigned* __restrict__ pos, const double* __restrict_
 	}
 	const unsigned p[3] = {pos[g.tpos[0] + a], pos[g.tpos[1] + b], pos[g.tpos[2] + c]};
 	const unsigned nP = (n + 1) % 3, nPP = (n + 2) % 3;
-	const double* len = tab + g.tlen[n];
-	const float* f = field + n * g.comp;
+	const bool is_dual = (FIELD == 1 || FIELD == 4);
 	unsigned q[3] = {p[0], p[1], p[2]};
 	double out;
 
-	if (INTERP == 1 && FIELD == 0)	// E, node
+	if (INTERP == 1 && !is_dual)	// Primary (E, J, D, rotH), node
 	{
 		if (p[n] == g.lines[n] - 1)	// only the lower value at the upper bound
 		{
 			--q[n];
-			out = fd_raw(f, g, len, n, q);
+			out = fd_raw_val<FIELD>(field, mat, g, tab, n, q);
 		}
 		else
 		{
-			const double delta = len[p[n]];
-			out = fd_raw(f, g, len, n, q);
+			const double delta = tab[g.tlen[n] + p[n]];
+			out = fd_raw_val<FIELD>(field, mat, g, tab, n, q);
 			if (delta == 0)
 				out = 0;
 			else if (p[n] != 0)	// only the upper value at the lower bound
 			{
 				--q[n];
-				out = out * tab[g.twa[n] + p[n]] + fd_raw(f, g, len, n, q) * tab[g.twb[n] + p[n]];
+				out = out * tab[g.twa[n] + p[n]] + fd_raw_val<FIELD>(field, mat, g, tab, n, q) * tab[g.twb[n] + p[n]];
 			}
 		}
 	}
-	else if (INTERP == 1)			// H, node
+	else if (INTERP == 1)			// Dual (H, B), node
 	{
 		if (p[0] == g.lines[0] - 1 || p[1] == g.lines[1] - 1 || p[2] == g.lines[2] - 1 || p[nP] == 0 || p[nPP] == 0)
 			out = 0;
 		else
 		{
-			out = fd_raw(f, g, len, n, q);
+			out = fd_raw_val<FIELD>(field, mat, g, tab, n, q);
 			--q[nP];
-			out += fd_raw(f, g, len, n, q);
+			out += fd_raw_val<FIELD>(field, mat, g, tab, n, q);
 			--q[nPP];
-			out += fd_raw(f, g, len, n, q);
+			out += fd_raw_val<FIELD>(field, mat, g, tab, n, q);
 			++q[nP];
-			out += fd_raw(f, g, len, n, q);
+			out += fd_raw_val<FIELD>(field, mat, g, tab, n, q);
 			out /= 4;
 		}
 	}
-	else if (INTERP == 2 && FIELD == 0)	// E, cell
+	else if (INTERP == 2 && !is_dual)	// Primary (E, J, D, rotH), cell
 	{
 		if (p[0] == g.lines[0] - 1 || p[1] == g.lines[1] - 1 || p[2] == g.lines[2] - 1)
 			out = 0;
 		else
 		{
-			out = fd_raw(f, g, len, n, q);
+			out = fd_raw_val<FIELD>(field, mat, g, tab, n, q);
 			++q[nP];
-			out += fd_raw(f, g, len, n, q);
+			out += fd_raw_val<FIELD>(field, mat, g, tab, n, q);
 			++q[nPP];
-			out += fd_raw(f, g, len, n, q);
+			out += fd_raw_val<FIELD>(field, mat, g, tab, n, q);
 			--q[nP];
-			out += fd_raw(f, g, len, n, q);
+			out += fd_raw_val<FIELD>(field, mat, g, tab, n, q);
 			out /= 4;
 		}
 	}
-	else if (INTERP == 2)			// H, cell
+	else if (INTERP == 2)			// Dual (H, B), cell
 	{
 		if (p[n] >= g.lines[n] - 1)
 			out = 0;
 		else
 		{
-			out = fd_raw(f, g, len, n, q);
+			out = fd_raw_val<FIELD>(field, mat, g, tab, n, q);
 			++q[n];
-			out = out * tab[g.twa[n] + p[n]] + fd_raw(f, g, len, n, q) * tab[g.twb[n] + p[n]];
+			out = out * tab[g.twa[n] + p[n]] + fd_raw_val<FIELD>(field, mat, g, tab, n, q) * tab[g.twb[n] + p[n]];
 		}
 	}
 	else							// no interpolation
-		out = fd_raw(f, g, len, n, q);
+		out = fd_raw_val<FIELD>(field, mat, g, tab, n, q);
 
 	td[o] = (float)out;
 }
@@ -214,13 +248,17 @@ k_fd_accumulate(size_t count, unsigned nf, unsigned samples, const float* __rest
 	}
 }
 
-typedef void (*fd_eval_fn)(fd_geom, const unsigned*, const double*, const float*, float*);
+typedef void (*fd_eval_fn)(fd_geom, const unsigned*, const double*, const float*, const float*, float*);
 
 fd_eval_fn fd_eval_kernel(int field, int interp)
 {
-	static const fd_eval_fn k[2][3] = {
+	static const fd_eval_fn k[6][3] = {
 		{k_fd_eval<0, 0>, k_fd_eval<0, 1>, k_fd_eval<0, 2>},
-		{k_fd_eval<1, 0>, k_fd_eval<1, 1>, k_fd_eval<1, 2>}};
+		{k_fd_eval<1, 0>, k_fd_eval<1, 1>, k_fd_eval<1, 2>},
+		{k_fd_eval<2, 0>, k_fd_eval<2, 1>, k_fd_eval<2, 2>},
+		{k_fd_eval<3, 0>, k_fd_eval<3, 1>, k_fd_eval<3, 2>},
+		{k_fd_eval<4, 0>, k_fd_eval<4, 1>, k_fd_eval<4, 2>},
+		{k_fd_eval<5, 0>, k_fd_eval<5, 1>, k_fd_eval<5, 2>}};
 	return k[field][interp];
 }
 
@@ -229,9 +267,16 @@ size_t fd_count(const gpu_fd_dump& d)
 	return (size_t)3 * d.num[0] * d.num[1] * d.num[2];
 }
 
-size_t fd_table_doubles(const gpu_core_grid& g)
+size_t fd_table_doubles(const gpu_core_grid& g, int field)
 {
-	return (size_t)3 * ((size_t)g.nx + g.ny + g.nz);
+	return (size_t)(field == 5 ? 4 : 3) * ((size_t)g.nx + g.ny + g.nz);
+}
+
+size_t fd_mat_bytes(const gpu_fd_dump& d)
+{
+	if (d.field < 2 || d.field > 4 || !d.mat)
+		return 0;
+	return (size_t)3 * d.mat_num[0] * d.mat_num[1] * d.mat_num[2] * sizeof(float);
 }
 
 } // namespace
@@ -245,7 +290,8 @@ struct gpu_fd
 	unsigned ph_slot;	// double-buffered host phasor staging slot (0 or 1)
 	size_t bytes;		// device memory held
 	unsigned* d_pos;	// the line lists of x, y, z
-	double* d_tab;		// len, wa, wb of x, y, z
+	double* d_tab;		// len, wa, wb (and nw for rotH) of x, y, z
+	float* d_mat;		// packed material box for J/D/B (NULL otherwise)
 	float* d_td;		// [GPU_FD_BATCH][count]
 	float* d_ph;		// [GPU_FD_BATCH][nf] (re, im)
 	float* d_acc;		// [nf][count] (re, im)
@@ -258,7 +304,8 @@ struct gpu_fd
 size_t gpu_fd_bytes_needed(const gpu_core_grid& g, const gpu_fd_dump& d)
 {
 	const size_t count = fd_count(d);
-	return ((size_t)d.num[0] + d.num[1] + d.num[2]) * sizeof(unsigned) + fd_table_doubles(g) * sizeof(double)
+	return ((size_t)d.num[0] + d.num[1] + d.num[2]) * sizeof(unsigned)
+		   + fd_table_doubles(g, d.field) * sizeof(double) + fd_mat_bytes(d)
 		   + (size_t)GPU_FD_BATCH * count * sizeof(float) + (size_t)GPU_FD_BATCH * d.freqs * 2 * sizeof(float)
 		   + (size_t)d.freqs * count * 2 * sizeof(float);
 }
@@ -272,6 +319,7 @@ void gpu_fd_destroy(gpu_fd* fd)
 			(void)gpuEventSynchronize(fd->ev[s]);	// the copy still reads h_ph
 	gpu_free(fd->d_pos);
 	gpu_free(fd->d_tab);
+	gpu_free(fd->d_mat);
 	gpu_free(fd->d_td);
 	gpu_free(fd->d_ph);
 	gpu_free(fd->d_acc);
@@ -288,17 +336,24 @@ void gpu_fd_destroy(gpu_fd* fd)
 gpu_fd* gpu_fd_create(const gpu_core_grid& g, const gpu_fd_dump& d, gpu_stream_t stream)
 {
 	const unsigned lines[3] = {g.nx, g.ny, g.nz};
-	bool valid = (d.field == 0 || d.field == 1) && d.interp >= 0 && d.interp <= 2 && d.freqs > 0;
+	bool valid = d.field >= 0 && d.field <= 5 && d.interp >= 0 && d.interp <= 2 && d.freqs > 0;
 	for (int n = 0; valid && n < 3; ++n)
 	{
 		valid = d.num[n] > 0 && d.pos[n] && d.len[n] && d.wa[n] && d.wb[n] && lines[n] > 1;
+		if (d.field == 5)
+			valid = valid && d.nw[n] != NULL;
 		for (unsigned k = 0; valid && k < d.num[n]; ++k)
 			valid = d.pos[n][k] < lines[n];
+	}
+	if (valid && d.field >= 2 && d.field <= 4 && d.mat != NULL)
+	{
+		for (int n = 0; valid && n < 3; ++n)
+			valid = d.mat_num[n] > 0 && d.mat_start[n] + d.mat_num[n] <= lines[n];
 	}
 	const size_t count = valid ? fd_count(d) : 0;
 	// 32-bit grid lines and a launch grid that fits
 	valid = valid && count / FD_BLOCK < 0x7fffffffu && (size_t)d.num[0] + d.num[1] + d.num[2] < 0xffffffffu
-			&& fd_table_doubles(g) < 0xffffffffu;
+			&& fd_table_doubles(g, d.field) < 0xffffffffu;
 	if (!valid)
 	{
 		GPU_CHECK(gpuErrorInvalidValue);
@@ -321,18 +376,22 @@ gpu_fd* gpu_fd_create(const gpu_core_grid& g, const gpu_fd_dump& d, gpu_stream_t
 		geo.lines[n] = lines[n];
 		geo.tpos[n] = off;
 		off += d.num[n];
+		geo.mat_start[n] = d.mat_start[n];
+		geo.mat_num[n] = d.mat_num[n];
+		geo.tnw[n] = 0;
 	}
+	geo.mat_comp = (size_t)d.mat_num[0] * d.mat_num[1] * d.mat_num[2];
 	geo.per = (size_t)d.num[0] * d.num[1] * d.num[2];
 	geo.count = count;
 	geo.comp = (size_t)g.nx * g.ny * g.nzp;
 	geo.stride[0] = (size_t)g.ny * g.nzp;
 	geo.stride[1] = g.nzp;
 
-	// host copies of the tables: len x, y, z, then wa x, y, z, then wb
+	// host copies of the tables: len x, y, z, then wa x, y, z, then wb (and nw for rotH)
 	std::vector<unsigned> pos;
 	std::vector<double> tab;
 	pos.reserve(off);
-	tab.reserve(fd_table_doubles(g));
+	tab.reserve(fd_table_doubles(g, d.field));
 	for (int n = 0; n < 3; ++n)
 		pos.insert(pos.end(), d.pos[n], d.pos[n] + d.num[n]);
 	const double* const* src[3] = {d.len, d.wa, d.wb};
@@ -343,10 +402,18 @@ gpu_fd* gpu_fd_create(const gpu_core_grid& g, const gpu_fd_dump& d, gpu_stream_t
 			dst[t][n] = (unsigned)tab.size();
 			tab.insert(tab.end(), src[t][n], src[t][n] + lines[n]);
 		}
+	if (d.field == 5)
+		for (int n = 0; n < 3; ++n)
+		{
+			geo.tnw[n] = (unsigned)tab.size();
+			tab.insert(tab.end(), d.nw[n], d.nw[n] + lines[n]);
+		}
 
 	const size_t ph_floats = (size_t)GPU_FD_BATCH * fd->nf * 2;
+	const size_t mat_bytes = fd_mat_bytes(d);
 	bool ok = gpu_malloc((void**)&fd->d_pos, pos.size() * sizeof(unsigned))
 			  && gpu_malloc((void**)&fd->d_tab, tab.size() * sizeof(double))
+			  && (mat_bytes == 0 || gpu_malloc((void**)&fd->d_mat, mat_bytes))
 			  && gpu_malloc((void**)&fd->d_td, (size_t)GPU_FD_BATCH * count * sizeof(float))
 			  && gpu_malloc((void**)&fd->d_ph, ph_floats * sizeof(float))
 			  && gpu_malloc((void**)&fd->d_acc, (size_t)fd->nf * count * 2 * sizeof(float))
@@ -366,6 +433,7 @@ gpu_fd* gpu_fd_create(const gpu_core_grid& g, const gpu_fd_dump& d, gpu_stream_t
 	// Pageable sources: the copies complete before gpu_stream_sync returns.
 	ok = ok && gpu_memcpy_h2d(fd->d_pos, pos.data(), pos.size() * sizeof(unsigned), stream)
 		 && gpu_memcpy_h2d(fd->d_tab, tab.data(), tab.size() * sizeof(double), stream)
+		 && (mat_bytes == 0 || gpu_memcpy_h2d(fd->d_mat, d.mat, mat_bytes, stream))
 		 && gpu_memset(fd->d_acc, 0, (size_t)fd->nf * count * 2 * sizeof(float), stream)
 		 && gpu_stream_sync(stream);
 	if (!ok)
@@ -410,7 +478,7 @@ bool gpu_fd_sample(gpu_fd* fd, const float* field, const float* phasors, gpu_str
 		   (size_t)fd->nf * 2 * sizeof(float));
 	const unsigned blocks = (unsigned)((count + FD_BLOCK - 1) / FD_BLOCK);
 	fd_eval_kernel(fd->field, fd->interp)<<<blocks, FD_BLOCK, 0, to_stream(stream)>>>(
-		fd->geom, fd->d_pos, fd->d_tab, field, fd->d_td + (size_t)fd->pending * count);
+		fd->geom, fd->d_pos, fd->d_tab, field, fd->d_mat, fd->d_td + (size_t)fd->pending * count);
 	if (!GPU_CHECK_LAUNCH())
 		return false;
 	if (++fd->pending == GPU_FD_BATCH)

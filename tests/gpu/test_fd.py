@@ -64,9 +64,9 @@ FALLBACK = 'it accumulates on the host instead'
 ITER_RE = re.compile(r'Time for (\d+) iterations')
 NF2FF_TOL = 1e-6
 
-# fd_dumps: the host path's reason per dump
-HOST_REASON = {'Jf_node': 'a J-Field dump', 'rotHf_node': 'a RotH-Field dump', 'Df_cell': 'a D-Field dump',
-               'Bf_node': 'a B-Field dump', 'Ef_subsampled': 'a sub-sampled box',
+# fd_dumps: dumps that remain on the host path (sub-sampled / opt-res);
+# J, rot(H), D, B now accumulate on the device alongside E and H.
+HOST_REASON = {'Ef_subsampled': 'a sub-sampled box',
                'Hf_optres': 'a box with an optimal resolution'}
 
 
@@ -112,9 +112,13 @@ def check_paths(c, label, log, model, case, mode):
         c.expect(not dev and all(host.get(n) == 'OPENEMS_GPU_FD=host' for n in names),
                  '%s: all %d dumps on the host (OPENEMS_GPU_FD=host)' % (label, len(names)))
     elif model == 'fd_dumps' and case == 'host':
-        bad = [n for n in names if host.get(n) != HOST_REASON[n]]
-        c.expect(not dev and not bad, '%s: all %d dumps on the host, each for its reason (%s)' % (
-            label, len(names), '; '.join('%s: %s' % (n, host.get(n)) for n in names)))
+        exp_host = set(HOST_REASON.keys())
+        exp_dev = set(names) - exp_host
+        bad_host = [n for n in exp_host if host.get(n) != HOST_REASON[n]]
+        c.expect(dev == exp_dev and not bad_host and set(host.keys()) == exp_host,
+                 '%s: %d dumps on device (%s) and %d on host (%s)' % (
+                     label, len(exp_dev), ', '.join(sorted(exp_dev)),
+                     len(exp_host), '; '.join('%s: %s' % (n, host.get(n)) for n in sorted(exp_host))))
     else:
         c.expect(dev == set(names) and not host, '%s: all %d dumps on the device' % (label, len(names)))
 
