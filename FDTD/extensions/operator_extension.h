@@ -32,6 +32,7 @@ class Engine_Extension;
 class Operator_Extension
 {
 	friend class Engine_Extension;
+	friend class Engine_GPU_Ext_SteadyState;
 public:
 	virtual ~Operator_Extension();
 

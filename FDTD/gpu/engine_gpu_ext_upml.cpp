@@ -16,6 +16,7 @@
 */
 
 #include "engine_gpu_ext_upml.h"
+#include "engine_gpu_ext_steadystate.h"
 #include "FDTD/extensions/operator_ext_upml.h"
 #include "FDTD/extensions/engine_extension.h"
 
@@ -121,6 +122,12 @@ bool Engine_GPU_Ext_UPML::CheckOrder(const std::vector<Engine_Extension*>& sorte
 	size_t first_other = sorted.size();
 	for (size_t n = 0; n < sorted.size(); ++n)
 	{
+		// SteadyState only reads voltages in Apply2Voltages (after UPML's
+		// DoPostVoltageUpdates) and has no pre/post hooks, so its default
+		// ENG_EXT_PRIO_STEADYSTATE (+2e6) above UPML (+1e6) is safe.
+		if (dynamic_cast<const Engine_GPU_Ext_SteadyState*>(sorted[n]) != NULL
+			&& sorted[n]->GetPriority() == ENG_EXT_PRIO_STEADYSTATE)
+			continue;
 		bool upml = dynamic_cast<const Engine_GPU_Ext_UPML*>(sorted[n]) != NULL;
 		if (!upml && first_other == sorted.size())
 			first_other = n;

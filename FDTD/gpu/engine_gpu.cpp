@@ -24,6 +24,7 @@
 #include "engine_gpu_ext_absorbing_bc.h"
 #include "engine_gpu_ext_dispersive.h"
 #include "engine_gpu_ext_debye.h"
+#include "engine_gpu_ext_steadystate.h"
 #include "gpu_device_select.h"
 
 #include "FDTD/extensions/operator_extension.h"
@@ -133,8 +134,11 @@ Engine_GPU::ExtSupport Engine_GPU::ClassifyExtension(const Operator_Extension* e
 		return EXT_SUPPORTED;
 	}
 	if (dynamic_cast<const Operator_Ext_SteadyState*>(ext))
+	{
 		tag = "steady state";
-	else if (dynamic_cast<const Operator_Ext_Cylinder*>(ext))
+		return EXT_SUPPORTED;
+	}
+	if (dynamic_cast<const Operator_Ext_Cylinder*>(ext))
 		tag = "cylindrical coordinates";
 	else
 		tag = "unknown";
@@ -280,6 +284,7 @@ void Engine_GPU::Reset()
 	m_mstats_printed = false;
 	memset(&m_mstats, 0, sizeof(m_mstats));
 	m_pending.clear();
+	m_ss_periods.clear();
 	Engine::Reset();
 }
 
@@ -362,6 +367,7 @@ void Engine_GPU::InitExtensions()
 	// mirror). Each active operator extension maps to a GPU one; until its
 	// device update exists it is recorded as pending.
 	m_pending.clear();
+	m_ss_periods.clear();
 	for (size_t n = 0; n < Op->GetNumberOfExtentions(); ++n)
 	{
 		Operator_Extension* op_ext = Op->GetExtension(n);
@@ -389,6 +395,13 @@ void Engine_GPU::InitExtensions()
 				eng_ext = new Engine_GPU_Ext_AbsorbingBC(abc);
 			else if (Operator_Ext_TFSF* tfsf = dynamic_cast<Operator_Ext_TFSF*>(op_ext))
 				eng_ext = new Engine_GPU_Ext_TFSF(tfsf);
+			else if (Operator_Ext_SteadyState* ss = dynamic_cast<Operator_Ext_SteadyState*>(op_ext))
+			{
+				Engine_GPU_Ext_SteadyState* gss = new Engine_GPU_Ext_SteadyState(ss);
+				if (gss->GetPeriodTS() > 0)
+					m_ss_periods.push_back(gss->GetPeriodTS());
+				eng_ext = gss;
+			}
 		}
 		if (eng_ext && m_fault_priority && !dynamic_cast<Engine_GPU_Ext_UPML*>(eng_ext))
 			eng_ext->SetPriority(m_fault_priority_value);
@@ -400,6 +413,17 @@ void Engine_GPU::InitExtensions()
 		else if (kind == EXT_PENDING && std::find(m_pending.begin(), m_pending.end(), tag) == m_pending.end())
 			m_pending.push_back(tag);
 	}
+}
+
+bool Engine_GPU::IsSteadyStateEval(unsigned int ts) const
+{
+	for (size_t i = 0; i < m_ss_periods.size(); ++i)
+	{
+		const unsigned int p = m_ss_periods[i];
+		if (p > 0 && ts >= 2 * p && (ts % p == 0))
+			return true;
+	}
+	return false;
 }
 
 bool Engine_GPU::ReadEnvironment(std::string& err)
@@ -1228,7 +1252,8 @@ bool Engine_GPU::IterateTS(unsigned int iterTS)
 		for (unsigned int n = 0; n < iterTS && !m_failed;)
 		{
 			unsigned int ts = numTS;
-			if (m_fused2 && (iterTS - n >= 2) && (long long)numTS != m_fault_ts && (long long)(numTS + 1) != m_fault_ts)
+			if (m_fused2 && (iterTS - n >= 2) && (long long)numTS != m_fault_ts && (long long)(numTS + 1) != m_fault_ts
+				&& !IsSteadyStateEval(numTS) && !IsSteadyStateEval(numTS + 1))
 			{
 				// 2-step temporally blocked fused E+H pair (ts, ts+1) with exact
 				// causal light-cone replay for extensions.

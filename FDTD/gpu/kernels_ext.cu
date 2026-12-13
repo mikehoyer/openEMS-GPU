@@ -1593,6 +1593,102 @@ bool gpu_debye_download_state(const gpu_debye* d, float* pole, float* pre, float
 	return ok && gpu_stream_sync(stream);
 }
 
+const unsigned SS_BLOCK = 128;
+
+__global__ void __launch_bounds__(SS_BLOCK)
+k_ss_record(unsigned count, unsigned stride, unsigned rel_pos, const unsigned long long* __restrict__ target,
+			const float* __restrict__ volt, float* __restrict__ records)
+{
+	const unsigned i = blockIdx.x * SS_BLOCK + threadIdx.x;
+	if (i >= count)
+		return;
+	records[(size_t)i * stride + rel_pos] = volt[target[i]];
+}
+
+struct gpu_ss
+{
+	unsigned count;
+	unsigned period;
+	size_t bytes;
+	unsigned long long* d_target;
+	float* d_records;	// [count][2*period]
+};
+
+size_t gpu_ss_bytes_needed(unsigned count, unsigned period)
+{
+	if (count == 0 || period == 0)
+		return 0;
+	return (size_t)count * sizeof(unsigned long long) + (size_t)count * 2 * period * sizeof(float);
+}
+
+void gpu_ss_destroy(gpu_ss* ss)
+{
+	if (!ss)
+		return;
+	gpu_free(ss->d_target);
+	gpu_free(ss->d_records);
+	delete ss;
+}
+
+gpu_ss* gpu_ss_create(unsigned count, unsigned period, const unsigned long long* target, gpu_stream_t stream)
+{
+	gpu_ss* ss = new (std::nothrow) gpu_ss();
+	if (!ss)
+	{
+		GPU_CHECK(gpuErrorInvalidValue);
+		return NULL;
+	}
+	ss->count = count;
+	ss->period = period;
+	if (count == 0 || period == 0)
+		return ss;
+	if (!target)
+	{
+		delete ss;
+		GPU_CHECK(gpuErrorInvalidValue);
+		return NULL;
+	}
+	const size_t b_target = (size_t)count * sizeof(unsigned long long);
+	const size_t b_rec = (size_t)count * 2 * period * sizeof(float);
+	bool ok = gpu_malloc((void**)&ss->d_target, b_target) && gpu_malloc((void**)&ss->d_records, b_rec)
+			  && gpu_memcpy_h2d(ss->d_target, target, b_target, stream) && gpu_memset(ss->d_records, 0, b_rec, stream)
+			  && gpu_stream_sync(stream);
+	if (!ok)
+	{
+		gpu_ss_destroy(ss);
+		return NULL;
+	}
+	ss->bytes = b_target + b_rec;
+	return ss;
+}
+
+size_t gpu_ss_device_bytes(const gpu_ss* ss)
+{
+	return ss ? ss->bytes : 0;
+}
+
+bool gpu_ss_record(const gpu_ss* ss, const float* volt, unsigned rel_pos, gpu_stream_t stream)
+{
+	if (!ss || (ss->count > 0 && ss->period > 0 && (!volt || rel_pos >= 2 * ss->period)))
+		return GPU_CHECK(gpuErrorInvalidValue);
+	if (ss->count == 0 || ss->period == 0)
+		return true;
+	const unsigned blocks = (ss->count + SS_BLOCK - 1) / SS_BLOCK;
+	k_ss_record<<<blocks, SS_BLOCK, 0, to_stream(stream)>>>(ss->count, 2 * ss->period, rel_pos, ss->d_target, volt,
+															 ss->d_records);
+	return GPU_CHECK_LAUNCH();
+}
+
+bool gpu_ss_download(const gpu_ss* ss, float* out, gpu_stream_t stream)
+{
+	if (!ss || (ss->count > 0 && ss->period > 0 && !out))
+		return GPU_CHECK(gpuErrorInvalidValue);
+	if (ss->count == 0 || ss->period == 0)
+		return true;
+	return gpu_memcpy_d2h(out, ss->d_records, (size_t)ss->count * 2 * ss->period * sizeof(float), stream)
+		   && gpu_stream_sync(stream);
+}
+
 bool gpu_inject_fault(gpu_stream_t stream)
 {
 	// More threads per block than any device allows: the launch fails with a

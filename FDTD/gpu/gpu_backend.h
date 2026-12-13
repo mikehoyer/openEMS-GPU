@@ -593,6 +593,24 @@ bool gpu_debye_apply(const gpu_debye* d, float* volt, gpu_stream_t stream);
 // Copies pole[poles*count], pre[count], ade[count] (any may be NULL). For tests.
 bool gpu_debye_download_state(const gpu_debye* d, float* pole, float* pre, float* ade, gpu_stream_t stream);
 
+// ---- Steady-state E-probe ring buffer (kernels_ext.cu) -------------------
+//
+// Device side of Engine_Ext_SteadyState's per-step E-probe recording
+// (engine_ext_steadystate.cpp). Each timestep writes `count` float probe
+// samples into a device ring buffer of length 2*period per probe
+// (records[probe * 2*period + rel_pos]) without host synchronisation; the
+// host downloads the ring buffer once per period for the double-precision
+// period-to-period difference reduction.
+struct gpu_ss;
+
+size_t gpu_ss_bytes_needed(unsigned count, unsigned period);
+gpu_ss* gpu_ss_create(unsigned count, unsigned period, const unsigned long long* target, gpu_stream_t stream);
+void gpu_ss_destroy(gpu_ss* ss);
+size_t gpu_ss_device_bytes(const gpu_ss* ss);
+bool gpu_ss_record(const gpu_ss* ss, const float* volt, unsigned rel_pos, gpu_stream_t stream);
+// Downloads [count][2*period] floats. Synchronous.
+bool gpu_ss_download(const gpu_ss* ss, float* out, gpu_stream_t stream);
+
 // ---- Energy for the end criteria (kernels_reduce.cu) ---------------------
 //
 // E = sum of volt^2 and H = sum of curr^2 over n < 3, i < nx-1, j < ny-1,

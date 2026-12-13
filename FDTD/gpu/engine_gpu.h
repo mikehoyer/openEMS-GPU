@@ -304,6 +304,7 @@ protected:
 	void FootprintMiss(int f, unsigned int idx) const;
 
 	virtual void InitExtensions();
+	bool IsSteadyStateEval(unsigned int ts) const;
 
 	const Operator_GPU* m_Op_GPU;
 	gpu_core_grid m_grid;
@@ -332,6 +333,7 @@ protected:
 	gpu_dirty_curr* m_v2;			//!< 2-step causal light-cone: V-cells patched at t+2
 	gpu_dirty_curr* m_h2;			//!< 2-step causal light-cone: H-cells patched at t+2
 	bool m_has_ext2;				//!< true if any extension touches E or H during 2-step replay
+	std::vector<unsigned int> m_ss_periods;	//!< SteadyState evaluation periods (step down fused2 on eval steps)
 	std::vector<unsigned int> m_dirty_ci;	//!< host dirty H-cells until UploadExtensions
 	std::vector<unsigned int> m_dirty_cj;
 	std::vector<unsigned int> m_dirty_ck;
