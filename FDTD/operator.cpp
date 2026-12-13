@@ -1057,7 +1057,11 @@ int Operator::CalcECOperator( DebugFlags debugFlags )
 		double bb[6];
 		for (size_t p = 0; p < allPrims.size(); ++p)
 		{
-			if (allPrims[p]->GetBoundBox(bb))
+			const bool has_bb = allPrims[p]->GetBoundBox(bb);
+			// CSPrimitives::GetBoundBox() returns untransformed coordinates in the
+			// primitive's bounding-box coordinate system; only cache a world-space
+			// z-range when there is no CSTransform and the coordinate systems match.
+			if (has_bb && !allPrims[p]->HasTransform() && allPrims[p]->GetBoundBoxCoordSystem() == m_MeshType)
 				m_PrimZRange[allPrims[p]] = std::make_pair(bb[4], bb[5]);
 			allPrims[p]->GetDimension();
 		}
