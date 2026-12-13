@@ -38,7 +38,7 @@ struct gpu_mur;
 class Engine_GPU_Ext_Mur : public Engine_GPU_Extension
 {
 public:
-	Engine_GPU_Ext_Mur(Operator_Ext_Mur_ABC* op_ext);
+	Engine_GPU_Ext_Mur(Operator_Ext_Mur_ABC* op_ext, bool quiet = false);
 	virtual ~Engine_GPU_Ext_Mur();
 
 	virtual bool Upload(std::string& err);

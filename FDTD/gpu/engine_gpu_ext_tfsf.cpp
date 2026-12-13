@@ -189,25 +189,33 @@ bool Engine_GPU_Ext_TFSF::Upload(std::string& err)
 				{
 					vpos[nPP] = cpos[nPP] = m_Op_TFSF->m_Start[nPP] + j;
 
-					v_target.push_back(gpu_core_index(g, nP, vpos[0], vpos[1], vpos[2]));
-					v_delay.push_back(m_Op_TFSF->m_VoltDelay[n][l][0][ui_pos]);
-					v_delta.push_back(m_Op_TFSF->m_VoltDelayDelta[n][l][0][ui_pos]);
-					v_amp.push_back(m_Op_TFSF->m_VoltAmp[n][l][0][ui_pos]);
+					if (m_Eng_GPU->OwnsGlobalX(vpos[0]))
+					{
+						const unsigned int lvx = m_Eng_GPU->GlobalToLocalX(vpos[0]);
+						v_target.push_back(gpu_core_index(g, nP, lvx, vpos[1], vpos[2]));
+						v_delay.push_back(m_Op_TFSF->m_VoltDelay[n][l][0][ui_pos]);
+						v_delta.push_back(m_Op_TFSF->m_VoltDelayDelta[n][l][0][ui_pos]);
+						v_amp.push_back(m_Op_TFSF->m_VoltAmp[n][l][0][ui_pos]);
 
-					v_target.push_back(gpu_core_index(g, nPP, vpos[0], vpos[1], vpos[2]));
-					v_delay.push_back(m_Op_TFSF->m_VoltDelay[n][l][1][ui_pos]);
-					v_delta.push_back(m_Op_TFSF->m_VoltDelayDelta[n][l][1][ui_pos]);
-					v_amp.push_back(m_Op_TFSF->m_VoltAmp[n][l][1][ui_pos]);
+						v_target.push_back(gpu_core_index(g, nPP, lvx, vpos[1], vpos[2]));
+						v_delay.push_back(m_Op_TFSF->m_VoltDelay[n][l][1][ui_pos]);
+						v_delta.push_back(m_Op_TFSF->m_VoltDelayDelta[n][l][1][ui_pos]);
+						v_amp.push_back(m_Op_TFSF->m_VoltAmp[n][l][1][ui_pos]);
+					}
 
-					c_target.push_back(gpu_core_index(g, nP, cpos[0], cpos[1], cpos[2]));
-					c_delay.push_back(m_Op_TFSF->m_CurrDelay[n][l][0][ui_pos]);
-					c_delta.push_back(m_Op_TFSF->m_CurrDelayDelta[n][l][0][ui_pos]);
-					c_amp.push_back(m_Op_TFSF->m_CurrAmp[n][l][0][ui_pos]);
+					if (m_Eng_GPU->OwnsGlobalX(cpos[0]))
+					{
+						const unsigned int lcx = m_Eng_GPU->GlobalToLocalX(cpos[0]);
+						c_target.push_back(gpu_core_index(g, nP, lcx, cpos[1], cpos[2]));
+						c_delay.push_back(m_Op_TFSF->m_CurrDelay[n][l][0][ui_pos]);
+						c_delta.push_back(m_Op_TFSF->m_CurrDelayDelta[n][l][0][ui_pos]);
+						c_amp.push_back(m_Op_TFSF->m_CurrAmp[n][l][0][ui_pos]);
 
-					c_target.push_back(gpu_core_index(g, nPP, cpos[0], cpos[1], cpos[2]));
-					c_delay.push_back(m_Op_TFSF->m_CurrDelay[n][l][1][ui_pos]);
-					c_delta.push_back(m_Op_TFSF->m_CurrDelayDelta[n][l][1][ui_pos]);
-					c_amp.push_back(m_Op_TFSF->m_CurrAmp[n][l][1][ui_pos]);
+						c_target.push_back(gpu_core_index(g, nPP, lcx, cpos[1], cpos[2]));
+						c_delay.push_back(m_Op_TFSF->m_CurrDelay[n][l][1][ui_pos]);
+						c_delta.push_back(m_Op_TFSF->m_CurrDelayDelta[n][l][1][ui_pos]);
+						c_amp.push_back(m_Op_TFSF->m_CurrAmp[n][l][1][ui_pos]);
+					}
 				}
 			}
 		}
@@ -215,11 +223,15 @@ bool Engine_GPU_Ext_TFSF::Upload(std::string& err)
 
 	// Note: CPU DoPostVoltageUpdates uses GetCurrentSignal() (H-field added to V),
 	// and DoPostCurrentUpdates uses GetVoltageSignal() (E-field added to I).
-	m_volt = gpu_tfsf_create((unsigned)v_target.size(), v_target.data(), v_delay.data(), v_delta.data(), v_amp.data(),
-							 exc->GetCurrentSignal(), total ? length : 0, m_Eng_GPU->GetStream());
+	m_volt = gpu_tfsf_create((unsigned)v_target.size(), v_target.empty() ? NULL : v_target.data(),
+							 v_delay.empty() ? NULL : v_delay.data(), v_delta.empty() ? NULL : v_delta.data(),
+							 v_amp.empty() ? NULL : v_amp.data(), exc->GetCurrentSignal(),
+							 v_target.empty() ? 0 : length, m_Eng_GPU->GetStream());
 	if (m_volt)
-		m_curr = gpu_tfsf_create((unsigned)c_target.size(), c_target.data(), c_delay.data(), c_delta.data(),
-								 c_amp.data(), exc->GetVoltageSignal(), total ? length : 0, m_Eng_GPU->GetStream());
+		m_curr = gpu_tfsf_create((unsigned)c_target.size(), c_target.empty() ? NULL : c_target.data(),
+								 c_delay.empty() ? NULL : c_delay.data(), c_delta.empty() ? NULL : c_delta.data(),
+								 c_amp.empty() ? NULL : c_amp.data(), exc->GetVoltageSignal(),
+								 c_target.empty() ? 0 : length, m_Eng_GPU->GetStream());
 	if (!m_volt || !m_curr)
 	{
 		err = std::string("uploading TFSF plane wave failed: ") + gpu_status_message();

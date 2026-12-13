@@ -53,12 +53,17 @@ public:
 	bool GetSlab(gpu_upml_slab& slab) const;
 
 	//! The non-empty slabs of all UPML extensions in exts, in list order.
-	static std::vector<gpu_upml_slab> Slabs(const std::vector<Engine_Extension*>& exts);
+	//! When x1 > 0, clips slab x-extents to [x0, x1) and shifts by x_offset
+	//! (returning only the geometry; coeff pointers remain pointing to the full
+	//! slab unless Upload is called).
+	static std::vector<gpu_upml_slab> Slabs(const std::vector<Engine_Extension*>& exts,
+											unsigned int x0 = 0, unsigned int x1 = 0, unsigned int x_offset = 0);
 	//! Upload the slabs of all UPML extensions in exts; NULL (and *err) on
 	//! failure, also NULL without error if there is none.
 	static gpu_upml* Upload(const std::vector<Engine_Extension*>& exts, const gpu_core_grid& grid,
 							gpu_stream_t stream, std::string& err,
-							bool double_buffer_volt = false, bool double_buffer_curr = false);
+							bool double_buffer_volt = false, bool double_buffer_curr = false,
+							unsigned int x0 = 0, unsigned int x1 = 0, unsigned int x_offset = 0);
 	//! false (with the reason) unless every UPML extension in the sorted list
 	//! comes before every other extension.
 	static bool CheckOrder(const std::vector<Engine_Extension*>& sorted, std::string& err);

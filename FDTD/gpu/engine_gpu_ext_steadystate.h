@@ -38,7 +38,7 @@ struct gpu_ss;
 class Engine_GPU_Ext_SteadyState : public Engine_GPU_Extension
 {
 public:
-	Engine_GPU_Ext_SteadyState(Operator_Ext_SteadyState* op_ext);
+	Engine_GPU_Ext_SteadyState(Operator_Ext_SteadyState* op_ext, bool is_peer = false);
 	virtual ~Engine_GPU_Ext_SteadyState();
 
 	virtual bool Upload(std::string& err);
@@ -62,6 +62,8 @@ public:
 	}
 
 	unsigned int GetPeriodTS() const {return m_Op_SS ? m_Op_SS->m_TS_period : 0;}
+	const Operator_Ext_SteadyState* GetOpSS() const {return m_Op_SS;}
+	bool DownloadLocalRecords(std::vector<float>& out, std::vector<size_t>& global_idx) const;
 
 protected:
 	class Proxy : public Engine_Ext_SteadyState
@@ -77,6 +79,7 @@ protected:
 	gpu_ss* m_ss;
 	double m_last_total_energy;
 	std::vector<float> m_host_records;
+	std::vector<size_t> m_probe_global_idx;
 };
 
 #endif // ENGINE_GPU_EXT_STEADYSTATE_H

@@ -16,10 +16,13 @@
 */
 
 // Device selection, shared by the GPU engine (--gpu-device) and the GPU unit
-// tests (--device). A choice is one of
+// tests (--device). A single choice is one of
 //   N            the runtime's device index
 //   pci:BB[:DD]  the device on PCI bus BB (hex), optionally slot DD
 //   auto         the first device that drives no display; device 0 if all do
+// The engine's multi-device parser (gpu_select_devices) additionally accepts
+//   all          all available GPUs (in device index order)
+//   A,B,...      a comma-separated list of distinct device specs (N or pci:...)
 // Host-only C++11 on top of gpu_backend.h.
 
 #ifndef GPU_DEVICE_SELECT_H
@@ -140,6 +143,86 @@ inline int gpu_select_device(const std::string& want, std::vector<gpu_device_inf
 		err = "no GPU device matches '" + want + buf;
 	}
 	return dev;
+}
+
+// Parses a single or multi-GPU device selector (see header comment):
+//   auto, N, pci:BB[:DD]  -> 1 device
+//   all                   -> all devices 0..count-1
+//   spec1,spec2,...       -> distinct devices in listed order
+// Returns true with chosen populated, or false with reason in err.
+inline bool gpu_select_devices(const std::string& want, std::vector<int>& chosen,
+							   std::vector<gpu_device_info>& devs, std::string& err, bool* warn = NULL)
+{
+	chosen.clear();
+	if (warn)
+		*warn = false;
+	if (want == "all")
+	{
+		devs.clear();
+		int count = 0;
+		if (!gpu_device_count(&count) || count < 1)
+		{
+			err = std::string("no GPU device found (") + gpu_status_message() + ")";
+			return false;
+		}
+		devs.resize(count);
+		for (int d = 0; d < count; ++d)
+		{
+			if (!gpu_device_props(d, &devs[d]))
+			{
+				char buf[64];
+				snprintf(buf, sizeof(buf), "cannot query GPU device %d: ", d);
+				err = buf + std::string(gpu_status_message());
+				return false;
+			}
+			chosen.push_back(d);
+		}
+		return true;
+	}
+	if (want.find(',') == std::string::npos)
+	{
+		int d = gpu_select_device(want, devs, err, warn);
+		if (d < 0)
+			return false;
+		chosen.push_back(d);
+		return true;
+	}
+	// Comma-separated list of individual device specs.
+	size_t pos = 0;
+	while (pos <= want.size())
+	{
+		size_t comma = want.find(',', pos);
+		std::string tok = (comma == std::string::npos) ? want.substr(pos) : want.substr(pos, comma - pos);
+		if (tok.empty() || tok == "auto" || tok == "all")
+		{
+			err = "invalid device entry '" + tok + "' in multi-GPU list '" + want + "'";
+			chosen.clear();
+			return false;
+		}
+		std::vector<gpu_device_info> tmp_devs;
+		int d = gpu_select_device(tok, tmp_devs, err, NULL);
+		if (d < 0)
+		{
+			chosen.clear();
+			return false;
+		}
+		if (devs.empty())
+			devs.swap(tmp_devs);
+		for (size_t i = 0; i < chosen.size(); ++i)
+			if (chosen[i] == d)
+			{
+				char buf[64];
+				snprintf(buf, sizeof(buf), "duplicate GPU device %d in '--gpu-device=%s'", d, want.c_str());
+				err = buf;
+				chosen.clear();
+				return false;
+			}
+		chosen.push_back(d);
+		if (comma == std::string::npos)
+			break;
+		pos = comma + 1;
+	}
+	return !chosen.empty();
 }
 
 #endif // GPU_DEVICE_SELECT_H

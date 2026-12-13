@@ -80,6 +80,8 @@ std::string ProcessFieldsFD_GPU::HostPathReason() const
 {
 	if (!m_Eng_GPU)
 		return "not run by the GPU engine";
+	if (m_Eng_GPU->IsMultiGPU())
+		return "multi-GPU mode";
 	if (m_Eng_GPU->GetFDMode() == Engine_GPU::FD_HOST)
 		return "OPENEMS_GPU_FD=host";
 	if ((m_DumpType != E_FIELD_DUMP) && (m_DumpType != H_FIELD_DUMP) && (m_DumpType != J_FIELD_DUMP)

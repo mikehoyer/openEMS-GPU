@@ -20,6 +20,8 @@
 #include "FDTD/extensions/operator_ext_upml.h"
 #include "FDTD/extensions/engine_extension.h"
 
+#include <algorithm>
+#include <cstring>
 #include <sstream>
 
 Engine_GPU_Ext_UPML::Engine_GPU_Ext_UPML(Operator_Ext_UPML* op_ext) : Engine_GPU_Extension(op_ext)
@@ -56,7 +58,8 @@ bool Engine_GPU_Ext_UPML::GetSlab(gpu_upml_slab& slab) const
 	return true;
 }
 
-std::vector<gpu_upml_slab> Engine_GPU_Ext_UPML::Slabs(const std::vector<Engine_Extension*>& exts)
+std::vector<gpu_upml_slab> Engine_GPU_Ext_UPML::Slabs(const std::vector<Engine_Extension*>& exts,
+													  unsigned int x0, unsigned int x1, unsigned int x_offset)
 {
 	std::vector<gpu_upml_slab> slabs;
 	for (size_t n = 0; n < exts.size(); ++n)
@@ -64,17 +67,96 @@ std::vector<gpu_upml_slab> Engine_GPU_Ext_UPML::Slabs(const std::vector<Engine_E
 		const Engine_GPU_Ext_UPML* u = dynamic_cast<const Engine_GPU_Ext_UPML*>(exts[n]);
 		gpu_upml_slab s;
 		if (u && u->GetSlab(s))
+		{
+			if (x1 > 0)
+			{
+				const unsigned int lo = std::max(s.start[0], x0);
+				const unsigned int hi = std::min(s.start[0] + s.num[0], x1);
+				if (lo >= hi)
+					continue;
+				s.start[0] = lo - x_offset;
+				s.num[0] = hi - lo;
+			}
 			slabs.push_back(s);
+		}
 	}
 	return slabs;
 }
 
 gpu_upml* Engine_GPU_Ext_UPML::Upload(const std::vector<Engine_Extension*>& exts, const gpu_core_grid& grid,
 									  gpu_stream_t stream, std::string& err,
-									  bool double_buffer_volt, bool double_buffer_curr)
+									  bool double_buffer_volt, bool double_buffer_curr,
+									  unsigned int x0, unsigned int x1, unsigned int x_offset)
 {
 	err.clear();
-	std::vector<gpu_upml_slab> slabs = Slabs(exts);
+	std::vector<gpu_upml_slab> slabs;
+	std::vector<std::vector<float> > sliced_bufs;
+	for (size_t n = 0; n < exts.size(); ++n)
+	{
+		const Engine_GPU_Ext_UPML* u = dynamic_cast<const Engine_GPU_Ext_UPML*>(exts[n]);
+		gpu_upml_slab s;
+		if (!u || !u->GetSlab(s))
+			continue;
+		if (x1 > 0)
+		{
+			const unsigned int orig_start = s.start[0];
+			const unsigned int orig_num = s.num[0];
+			const unsigned int lo = std::max(orig_start, x0);
+			const unsigned int hi = std::min(orig_start + orig_num, x1);
+			if (lo >= hi)
+				continue;
+			if (lo != orig_start || hi != orig_start + orig_num)
+			{
+				const unsigned int new_num = hi - lo;
+				const size_t plane = (size_t)s.num[1] * s.num[2];
+				const size_t old_comp = (size_t)orig_num * plane;
+				const size_t new_comp = (size_t)new_num * plane;
+				const size_t dx = (size_t)(lo - orig_start) * plane;
+				const float* srcs[6] = {s.vv, s.vvfo, s.vvfn, s.ii, s.iifo, s.iifn};
+				const size_t base = sliced_bufs.size();
+				sliced_bufs.resize(base + 6);
+				for (int a = 0; a < 6; ++a)
+				{
+					std::vector<float>& dst = sliced_bufs[base + a];
+					dst.resize(3 * new_comp);
+					for (int c = 0; c < 3; ++c)
+						memcpy(&dst[(size_t)c * new_comp], srcs[a] + (size_t)c * old_comp + dx,
+							   new_comp * sizeof(float));
+				}
+				// Pointers fixed up below after sliced_bufs stops growing.
+			}
+			s.start[0] = lo - x_offset;
+			s.num[0] = hi - lo;
+		}
+		slabs.push_back(s);
+	}
+	if (x1 > 0 && !sliced_bufs.empty())
+	{
+		// Rebind sliced pointers now that sliced_bufs will not reallocate.
+		size_t si = 0, bi = 0;
+		for (size_t n = 0; n < exts.size(); ++n)
+		{
+			const Engine_GPU_Ext_UPML* u = dynamic_cast<const Engine_GPU_Ext_UPML*>(exts[n]);
+			gpu_upml_slab orig;
+			if (!u || !u->GetSlab(orig))
+				continue;
+			const unsigned int lo = std::max(orig.start[0], x0);
+			const unsigned int hi = std::min(orig.start[0] + orig.num[0], x1);
+			if (lo >= hi)
+				continue;
+			if (lo != orig.start[0] || hi != orig.start[0] + orig.num[0])
+			{
+				slabs[si].vv = sliced_bufs[bi + 0].data();
+				slabs[si].vvfo = sliced_bufs[bi + 1].data();
+				slabs[si].vvfn = sliced_bufs[bi + 2].data();
+				slabs[si].ii = sliced_bufs[bi + 3].data();
+				slabs[si].iifo = sliced_bufs[bi + 4].data();
+				slabs[si].iifn = sliced_bufs[bi + 5].data();
+				bi += 6;
+			}
+			++si;
+		}
+	}
 	if (slabs.empty())
 		return NULL;
 	std::ostringstream why;

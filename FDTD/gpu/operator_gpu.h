@@ -71,12 +71,15 @@ public:
 	unsigned int GetNumThreads() const {return m_numThreads;}
 
 	//! Static helpers working on any Operator_Multithread (Operator_GPU,
-	//! Operator_Cylinder, Operator_CylinderMultiGrid).
+	//! Operator_Cylinder, Operator_CylinderMultiGrid). When xCount > 0, only
+	//! the x-slab [xBegin, xBegin + xCount) is written (for multi-GPU ranks).
 	static void FlattenOperatorCoefficients(const Operator_Multithread* op, unsigned int n, CoeffKind kind,
-											float* dst, unsigned int nzp, unsigned int numThreads = 0);
+											float* dst, unsigned int nzp, unsigned int numThreads = 0,
+											unsigned int xBegin = 0, unsigned int xCount = 0);
 	static bool CompressOperatorCoefficients(const Operator_Multithread* op, std::vector<float> rows[2],
 											 std::vector<unsigned int> idx[2], unsigned int nzp,
-											 size_t maxRows, size_t distinct[2]);
+											 size_t maxRows, size_t distinct[2],
+											 unsigned int xBegin = 0, unsigned int xCount = 0);
 	static FDTD_FLOAT GetOperatorCoeff(const Operator_Multithread* op, CoeffKind kind, unsigned int n,
 									   unsigned int x, unsigned int y, unsigned int z);
 	static unsigned int GetOperatorNumThreads(const Operator_Multithread* op);
@@ -85,7 +88,7 @@ protected:
 	Operator_GPU();
 
 	static void FlattenOperatorLines(const Operator_Multithread* op, unsigned int n, CoeffKind kind, float* dst,
-									 unsigned int nzp, unsigned int startX, unsigned int stopX);
+									 unsigned int nzp, unsigned int startX, unsigned int stopX, unsigned int xOrigin);
 };
 
 #endif // OPERATOR_GPU_H

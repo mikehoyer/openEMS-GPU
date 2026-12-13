@@ -95,14 +95,28 @@ bool Engine_GPU_Ext_Excitation::CollectCurrEdges(std::vector<VoltEdge>& out) con
 
 namespace
 {
-gpu_exc_list* upload(const gpu_core_grid& g, unsigned int count, unsigned int* const index[3],
+gpu_exc_list* upload(const Engine_GPU* eng, const gpu_core_grid& g, unsigned int count, unsigned int* const index[3],
 					 const unsigned short* dir, const unsigned int* delay, const FDTD_FLOAT* amp,
 					 const FDTD_FLOAT* signal, unsigned int length, gpu_stream_t stream)
 {
-	std::vector<unsigned long long> target(count);
+	std::vector<unsigned long long> target;
+	std::vector<unsigned int> f_delay;
+	std::vector<float> f_amp;
+	target.reserve(count);
+	f_delay.reserve(count);
+	f_amp.reserve(count);
 	for (unsigned int n = 0; n < count; ++n)
-		target[n] = gpu_core_index(g, dir[n], index[0][n], index[1][n], index[2][n]);
-	return gpu_exc_create(count, target.data(), delay, amp, signal, length, stream);
+	{
+		const unsigned int gx = index[0][n];
+		if (!eng->OwnsGlobalX(gx))
+			continue;
+		target.push_back(gpu_core_index(g, dir[n], eng->GlobalToLocalX(gx), index[1][n], index[2][n]));
+		f_delay.push_back(delay[n]);
+		f_amp.push_back(amp[n]);
+	}
+	const unsigned int fcount = (unsigned int)target.size();
+	return gpu_exc_create(fcount, fcount ? target.data() : NULL, fcount ? f_delay.data() : NULL,
+						  fcount ? f_amp.data() : NULL, signal, fcount ? length : 0, stream);
 }
 }
 
@@ -122,13 +136,13 @@ bool Engine_GPU_Ext_Excitation::Upload(std::string& err)
 	}
 	const gpu_core_grid& g = m_Eng_GPU->GetGrid();
 	unsigned int length = exc->GetLength();
-	m_volt = upload(g, m_Op_Exc->Volt_Count, m_Op_Exc->Volt_index, m_Op_Exc->Volt_dir, m_Op_Exc->Volt_delay,
+	m_volt = upload(m_Eng_GPU, g, m_Op_Exc->Volt_Count, m_Op_Exc->Volt_index, m_Op_Exc->Volt_dir, m_Op_Exc->Volt_delay,
 					m_Op_Exc->Volt_amp, exc->GetVoltageSignal(), m_Op_Exc->Volt_Count ? length : 0,
 					m_Eng_GPU->GetStream());
 	if (m_volt)
-		m_curr = upload(g, m_Op_Exc->Curr_Count, m_Op_Exc->Curr_index, m_Op_Exc->Curr_dir, m_Op_Exc->Curr_delay,
-						m_Op_Exc->Curr_amp, exc->GetCurrentSignal(), m_Op_Exc->Curr_Count ? length : 0,
-						m_Eng_GPU->GetStream());
+		m_curr = upload(m_Eng_GPU, g, m_Op_Exc->Curr_Count, m_Op_Exc->Curr_index, m_Op_Exc->Curr_dir,
+						m_Op_Exc->Curr_delay, m_Op_Exc->Curr_amp, exc->GetCurrentSignal(),
+						m_Op_Exc->Curr_Count ? length : 0, m_Eng_GPU->GetStream());
 	if (!m_volt || !m_curr)
 	{
 		err = std::string("uploading the excitation failed: ") + gpu_status_message();

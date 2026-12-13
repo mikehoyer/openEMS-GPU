@@ -73,29 +73,42 @@ bool Engine_GPU_Ext_LumpedRLC::Upload(std::string& err)
 	m_vrot = m_jrot = 0;
 	const unsigned count = m_Op_RLC->RLC_count;
 	const gpu_core_grid& g = m_Eng_GPU->GetGrid();
-	std::vector<unsigned long long> target(count);
+	std::vector<unsigned long long> target;
+	std::vector<float> coeff_buf[GPU_RLC_NCOEFF];
+	target.reserve(count);
+	for (int c = 0; c < GPU_RLC_NCOEFF; ++c)
+		coeff_buf[c].reserve(count);
+	const float* src_coeff[GPU_RLC_NCOEFF];
+	src_coeff[GPU_RLC_ILV] = m_Op_RLC->v_RLC_ilv;
+	src_coeff[GPU_RLC_I2V] = m_Op_RLC->v_RLC_i2v;
+	src_coeff[GPU_RLC_VV2] = m_Op_RLC->v_RLC_vv2;
+	src_coeff[GPU_RLC_VJ1] = m_Op_RLC->v_RLC_vj1;
+	src_coeff[GPU_RLC_VJ2] = m_Op_RLC->v_RLC_vj2;
+	src_coeff[GPU_RLC_VVD] = m_Op_RLC->v_RLC_vvd;
+	src_coeff[GPU_RLC_IB0] = m_Op_RLC->v_RLC_ib0;
+	src_coeff[GPU_RLC_B1] = m_Op_RLC->v_RLC_b1;
+	src_coeff[GPU_RLC_B2] = m_Op_RLC->v_RLC_b2;
 	for (unsigned n = 0; n < count; ++n)
 	{
 		int dir = m_Op_RLC->v_RLC_dir[n];
 		unsigned x = m_Op_RLC->v_RLC_pos[0][n], y = m_Op_RLC->v_RLC_pos[1][n], z = m_Op_RLC->v_RLC_pos[2][n];
-		if (dir < 0 || dir > 2 || x >= g.nx || y >= g.ny || z >= g.nz)
+		if (!m_Eng_GPU->OwnsGlobalX(x))
+			continue;
+		unsigned lx = m_Eng_GPU->GlobalToLocalX(x);
+		if (dir < 0 || dir > 2 || lx >= g.nx || y >= g.ny || z >= g.nz)
 		{
 			err = "entry " + std::to_string(n) + " lies outside the grid";
 			return false;
 		}
-		target[n] = gpu_core_index(g, dir, x, y, z);
+		target.push_back(gpu_core_index(g, dir, lx, y, z));
+		for (int c = 0; c < GPU_RLC_NCOEFF; ++c)
+			coeff_buf[c].push_back(src_coeff[c][n]);
 	}
+	const unsigned fcount = (unsigned)target.size();
 	const float* coeff[GPU_RLC_NCOEFF];
-	coeff[GPU_RLC_ILV] = m_Op_RLC->v_RLC_ilv;
-	coeff[GPU_RLC_I2V] = m_Op_RLC->v_RLC_i2v;
-	coeff[GPU_RLC_VV2] = m_Op_RLC->v_RLC_vv2;
-	coeff[GPU_RLC_VJ1] = m_Op_RLC->v_RLC_vj1;
-	coeff[GPU_RLC_VJ2] = m_Op_RLC->v_RLC_vj2;
-	coeff[GPU_RLC_VVD] = m_Op_RLC->v_RLC_vvd;
-	coeff[GPU_RLC_IB0] = m_Op_RLC->v_RLC_ib0;
-	coeff[GPU_RLC_B1] = m_Op_RLC->v_RLC_b1;
-	coeff[GPU_RLC_B2] = m_Op_RLC->v_RLC_b2;
-	m_rlc = gpu_rlc_create(count, target.data(), coeff, m_Eng_GPU->GetStream());
+	for (int c = 0; c < GPU_RLC_NCOEFF; ++c)
+		coeff[c] = fcount ? coeff_buf[c].data() : NULL;
+	m_rlc = gpu_rlc_create(fcount, fcount ? target.data() : NULL, coeff, m_Eng_GPU->GetStream());
 	if (!m_rlc)
 	{
 		err = std::string("uploading the lumped RLC entries failed: ") + gpu_status_message();

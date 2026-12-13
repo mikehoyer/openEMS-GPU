@@ -210,7 +210,10 @@ bool Engine_GPU_Ext_Dispersive::Upload(std::string& err)
 				for (unsigned i = 0; i < count; ++i)
 				{
 					const unsigned x = pos[0][i], y = pos[1][i], z = pos[2][i];
-					if (x >= g.nx || y >= g.ny || z >= g.nz)
+					if (!m_Eng_GPU->OwnsGlobalX(x))
+						continue;
+					const unsigned lx = m_Eng_GPU->GlobalToLocalX(x);
+					if (lx >= g.nx || y >= g.ny || z >= g.nz)
 					{
 						err = "dispersive cell " + std::to_string(i) + " of order " + std::to_string(o)
 							  + " lies outside the grid";
@@ -222,7 +225,7 @@ bool Engine_GPU_Ext_Dispersive::Upload(std::string& err)
 					// ADE starts at +0 and stays +0 forever, and F - (+0) == F bit for bit.
 					if (!pole && ce == 0.0f && !std::signbit(ce) && ci >= 0.0f && !std::signbit(ci) && std::isfinite(ci))
 						continue;
-					target.push_back(gpu_core_index(g, n, x, y, z));
+					target.push_back(gpu_core_index(g, n, lx, y, z));
 					a_int.push_back(ci);
 					a_ext.push_back(ce);
 					if (with_lor)

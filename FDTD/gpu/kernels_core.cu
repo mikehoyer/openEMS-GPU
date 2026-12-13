@@ -326,12 +326,12 @@ __device__ inline bool upml_find(const upml_half& u, unsigned i, unsigned j, uns
 // Split E update without UPML (small kernarg, no UPML register pressure).
 template <int C>
 __global__ void __launch_bounds__(CORE_MAX_THREADS)
-k_update_volt_nopml(unsigned ny, unsigned nz, unsigned nzp, size_t comp, float* __restrict__ volt,
+k_update_volt_nopml(unsigned i_begin, unsigned ny, unsigned nz, unsigned nzp, size_t comp, float* __restrict__ volt,
 					const float* __restrict__ curr, coeff_args q)
 {
 	const unsigned k = blockIdx.x * blockDim.x + threadIdx.x;
 	const unsigned j = blockIdx.y * blockDim.y + threadIdx.y;
-	const unsigned i = blockIdx.z;
+	const unsigned i = i_begin + blockIdx.z;
 	if (k >= nz || j >= ny)
 		return;
 	const upml_cell u = {0, 0, NULL};
@@ -342,12 +342,12 @@ k_update_volt_nopml(unsigned ny, unsigned nz, unsigned nzp, size_t comp, float* 
 // Split E update with UPML; blocks wholly outside all slabs skip upml_find.
 template <int C>
 __global__ void __launch_bounds__(CORE_MAX_THREADS)
-k_update_volt_upml(unsigned ny, unsigned nz, unsigned nzp, size_t comp, float* __restrict__ volt,
+k_update_volt_upml(unsigned i_begin, unsigned ny, unsigned nz, unsigned nzp, size_t comp, float* __restrict__ volt,
 				   const float* __restrict__ curr, coeff_args q, upml_half h)
 {
 	const unsigned k = blockIdx.x * blockDim.x + threadIdx.x;
 	const unsigned j = blockIdx.y * blockDim.y + threadIdx.y;
-	const unsigned i = blockIdx.z;
+	const unsigned i = i_begin + blockIdx.z;
 	if (k >= nz || j >= ny)
 		return;
 	const size_t plane = (size_t)ny * nzp;
@@ -368,12 +368,12 @@ k_update_volt_upml(unsigned ny, unsigned nz, unsigned nzp, size_t comp, float* _
 // Split H update without UPML.
 template <int C>
 __global__ void __launch_bounds__(CORE_MAX_THREADS)
-k_update_curr_nopml(unsigned ny, unsigned nz, unsigned nzp, size_t comp, float* __restrict__ curr,
+k_update_curr_nopml(unsigned i_begin, unsigned ny, unsigned nz, unsigned nzp, size_t comp, float* __restrict__ curr,
 					const float* __restrict__ volt, coeff_args q)
 {
 	const unsigned k = blockIdx.x * blockDim.x + threadIdx.x;
 	const unsigned j = blockIdx.y * blockDim.y + threadIdx.y;
-	const unsigned i = blockIdx.z;
+	const unsigned i = i_begin + blockIdx.z;
 	if (k >= nz || j + 1 >= ny)
 		return;
 	const upml_cell u = {0, 0, NULL};
@@ -385,12 +385,12 @@ k_update_curr_nopml(unsigned ny, unsigned nz, unsigned nzp, size_t comp, float* 
 // Split H update with UPML; blocks wholly outside all slabs skip upml_find.
 template <int C>
 __global__ void __launch_bounds__(CORE_MAX_THREADS)
-k_update_curr_upml(unsigned nx, unsigned ny, unsigned nz, unsigned nzp, size_t comp, float* __restrict__ curr,
-				   const float* __restrict__ volt, coeff_args q, upml_half h)
+k_update_curr_upml(unsigned i_begin, unsigned nx, unsigned ny, unsigned nz, unsigned nzp, size_t comp,
+				   float* __restrict__ curr, const float* __restrict__ volt, coeff_args q, upml_half h)
 {
 	const unsigned k = blockIdx.x * blockDim.x + threadIdx.x;
 	const unsigned j = blockIdx.y * blockDim.y + threadIdx.y;
-	const unsigned i = blockIdx.z;
+	const unsigned i = i_begin + blockIdx.z;
 	if (k >= nz || j >= ny)
 		return;
 	const bool core = (i + 1 < nx && j + 1 < ny);
@@ -2721,6 +2721,28 @@ bool gpu_upml_download_flux(const gpu_upml* u, unsigned s, float* volt_flux, flo
 	return gpu_upml_download_flux_phase(u, s, 0, 0, volt_flux, curr_flux, stream);
 }
 
+float* gpu_upml_flux_ptr(const gpu_upml* u, int half, int phase, unsigned s, unsigned comp, unsigned x_rel)
+{
+	if (!u || (half != 0 && half != 1) || s >= u->count || comp >= 3 || x_rel >= u->num[s][0])
+		return NULL;
+	const int p = u->db_flux[half] ? (phase & 1) : 0;
+	const size_t plane = (size_t)u->num[s][1] * u->num[s][2];
+	const size_t sc = (size_t)u->num[s][0] * plane;
+	return u->d_flux[half][p] + u->off[s] + comp * sc + (size_t)x_rel * plane;
+}
+
+bool gpu_upml_slab_box(const gpu_upml* u, unsigned s, unsigned start[3], unsigned num[3])
+{
+	if (!u || s >= u->count)
+		return false;
+	for (int a = 0; a < 3; ++a)
+	{
+		start[a] = u->start[s][a];
+		num[a] = u->num[s][a];
+	}
+	return true;
+}
+
 // ---- launch shape -----------------------------------------------------------------
 
 namespace
@@ -2881,38 +2903,47 @@ bool upml_matches(const gpu_upml* u, const gpu_core_grid& g)
 }
 
 template <int C>
-bool launch_volt(const gpu_core_grid& g, float* volt, const float* curr, const coeff_args& q, gpuStream_t st,
-				 const gpu_upml* upml)
+bool launch_volt(const gpu_core_grid& g, unsigned i_begin, unsigned i_end, float* volt, const float* curr,
+				 const coeff_args& q, gpuStream_t st, const gpu_upml* upml)
 {
+	if (i_begin >= i_end)
+		return true;
 	const gpu_core_launch& L = launch_shape();
 	const size_t comp = (size_t)g.nx * g.ny * g.nzp;
 	const dim3 block(L.bx, L.by, 1);
-	const dim3 grid((g.nz + L.bx - 1) / L.bx, (g.ny + L.by - 1) / L.by, g.nx);
+	const dim3 grid((g.nz + L.bx - 1) / L.bx, (g.ny + L.by - 1) / L.by, i_end - i_begin);
 	if (upml && upml->count)
-		k_update_volt_upml<C><<<grid, block, 0, st>>>(g.ny, g.nz, g.nzp, comp, volt, curr, q, upml_args(upml, 0));
+		k_update_volt_upml<C><<<grid, block, 0, st>>>(i_begin, g.ny, g.nz, g.nzp, comp, volt, curr, q,
+													  upml_args(upml, 0));
 	else
-		k_update_volt_nopml<C><<<grid, block, 0, st>>>(g.ny, g.nz, g.nzp, comp, volt, curr, q);
+		k_update_volt_nopml<C><<<grid, block, 0, st>>>(i_begin, g.ny, g.nz, g.nzp, comp, volt, curr, q);
 	return GPU_CHECK_LAUNCH();
 }
 
 template <int C>
-bool launch_curr(const gpu_core_grid& g, float* curr, const float* volt, const coeff_args& q, gpuStream_t st,
-				 const gpu_upml* upml)
+bool launch_curr(const gpu_core_grid& g, unsigned i_begin, unsigned i_end, float* curr, const float* volt,
+				 const coeff_args& q, gpuStream_t st, const gpu_upml* upml)
 {
+	if (i_begin >= i_end)
+		return true;
 	const gpu_core_launch& L = launch_shape();
 	const size_t comp = (size_t)g.nx * g.ny * g.nzp;
 	const dim3 block(L.bx, L.by, 1);
 	if (upml && upml->count)
 	{
-		const dim3 grid((g.nz + L.bx - 1) / L.bx, (g.ny + L.by - 1) / L.by, g.nx);
-		k_update_curr_upml<C><<<grid, block, 0, st>>>(g.nx, g.ny, g.nz, g.nzp, comp, curr, volt, q, upml_args(upml, 1));
+		const dim3 grid((g.nz + L.bx - 1) / L.bx, (g.ny + L.by - 1) / L.by, i_end - i_begin);
+		k_update_curr_upml<C><<<grid, block, 0, st>>>(i_begin, g.nx, g.ny, g.nz, g.nzp, comp, curr, volt, q,
+													  upml_args(upml, 1));
 	}
 	else
 	{
 		if (g.nx < 2 || g.ny < 2)
 			return true;	// no H cell the core updates
-		const dim3 grid((g.nz + L.bx - 1) / L.bx, (g.ny - 1 + L.by - 1) / L.by, g.nx - 1);
-		k_update_curr_nopml<C><<<grid, block, 0, st>>>(g.ny, g.nz, g.nzp, comp, curr, volt, q);
+		const unsigned cur_end = (i_end < g.nx - 1) ? i_end : (g.nx - 1);
+		if (i_begin >= cur_end)
+			return true;
+		const dim3 grid((g.nz + L.bx - 1) / L.bx, (g.ny - 1 + L.by - 1) / L.by, cur_end - i_begin);
+		k_update_curr_nopml<C><<<grid, block, 0, st>>>(i_begin, g.ny, g.nz, g.nzp, comp, curr, volt, q);
 	}
 	return GPU_CHECK_LAUNCH();
 }
@@ -3019,42 +3050,56 @@ int coeff_mode(const gpu_core_coeff& c, int half, coeff_args* q)
 }
 }
 
-bool gpu_core_update_volt(const gpu_core_grid& g, float* volt, const float* curr, const gpu_core_coeff& c,
-						  gpu_stream_t stream, const gpu_upml* upml)
+bool gpu_core_update_volt_range(const gpu_core_grid& g, unsigned i_begin, unsigned i_end,
+								float* volt, const float* curr, const gpu_core_coeff& c,
+								gpu_stream_t stream, const gpu_upml* upml)
 {
-	if (!grid_ok(g) || !upml_matches(upml, g) || !coeff_ok(c))
+	if (!grid_ok(g) || !upml_matches(upml, g) || !coeff_ok(c) || i_begin > i_end || i_end > g.nx)
 		return GPU_CHECK(gpuErrorInvalidValue);
-	if (g.nx == 0 || g.ny == 0 || g.nz == 0)
+	if (i_begin == i_end || g.ny == 0 || g.nz == 0)
 		return true;
 	coeff_args q;
 	switch (coeff_mode(c, 0, &q))
 	{
 	case C_IDX32:
-		return launch_volt<C_IDX32>(g, volt, curr, q, to_stream(stream), upml);
+		return launch_volt<C_IDX32>(g, i_begin, i_end, volt, curr, q, to_stream(stream), upml);
 	case C_IDX16:
-		return launch_volt<C_IDX16>(g, volt, curr, q, to_stream(stream), upml);
+		return launch_volt<C_IDX16>(g, i_begin, i_end, volt, curr, q, to_stream(stream), upml);
 	default:
-		return launch_volt<C_ARRAYS>(g, volt, curr, q, to_stream(stream), upml);
+		return launch_volt<C_ARRAYS>(g, i_begin, i_end, volt, curr, q, to_stream(stream), upml);
 	}
 }
 
-bool gpu_core_update_curr(const gpu_core_grid& g, float* curr, const float* volt, const gpu_core_coeff& c,
-						  gpu_stream_t stream, const gpu_upml* upml)
+bool gpu_core_update_curr_range(const gpu_core_grid& g, unsigned i_begin, unsigned i_end,
+								float* curr, const float* volt, const gpu_core_coeff& c,
+								gpu_stream_t stream, const gpu_upml* upml)
 {
-	if (!grid_ok(g) || !upml_matches(upml, g) || !coeff_ok(c))
+	if (!grid_ok(g) || !upml_matches(upml, g) || !coeff_ok(c) || i_begin > i_end || i_end > g.nx)
 		return GPU_CHECK(gpuErrorInvalidValue);
-	if (g.nx == 0 || g.ny == 0 || g.nz == 0)
+	if (i_begin == i_end || g.ny == 0 || g.nz == 0)
 		return true;
 	coeff_args q;
 	switch (coeff_mode(c, 1, &q))
 	{
 	case C_IDX32:
-		return launch_curr<C_IDX32>(g, curr, volt, q, to_stream(stream), upml);
+		return launch_curr<C_IDX32>(g, i_begin, i_end, curr, volt, q, to_stream(stream), upml);
 	case C_IDX16:
-		return launch_curr<C_IDX16>(g, curr, volt, q, to_stream(stream), upml);
+		return launch_curr<C_IDX16>(g, i_begin, i_end, curr, volt, q, to_stream(stream), upml);
 	default:
-		return launch_curr<C_ARRAYS>(g, curr, volt, q, to_stream(stream), upml);
+		return launch_curr<C_ARRAYS>(g, i_begin, i_end, curr, volt, q, to_stream(stream), upml);
 	}
+}
+
+bool gpu_core_update_volt(const gpu_core_grid& g, float* volt, const float* curr, const gpu_core_coeff& c,
+						  gpu_stream_t stream, const gpu_upml* upml)
+{
+	return gpu_core_update_volt_range(g, 0, g.nx, volt, curr, c, stream, upml);
+}
+
+bool gpu_core_update_curr(const gpu_core_grid& g, float* curr, const float* volt, const gpu_core_coeff& c,
+						  gpu_stream_t stream, const gpu_upml* upml)
+{
+	return gpu_core_update_curr_range(g, 0, g.nx, curr, volt, c, stream, upml);
 }
 
 bool gpu_core_update_volt(const gpu_core_grid& g, float* volt, const float* curr,

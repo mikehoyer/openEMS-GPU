@@ -255,6 +255,14 @@ bool gpu_stream_create(gpu_stream_t* stream)
 	return ok;
 }
 
+bool gpu_stream_create_nonblocking(gpu_stream_t* stream)
+{
+	gpuStream_t s = 0;
+	bool ok = GPU_CHECK(gpuStreamCreateWithFlags(&s, gpuStreamNonBlocking));
+	*stream = reinterpret_cast<gpu_stream_t>(s);
+	return ok;
+}
+
 bool gpu_stream_destroy(gpu_stream_t stream)
 {
 	return stream == 0 || GPU_CHECK(gpuStreamDestroy(to_stream(stream)));
@@ -265,15 +273,61 @@ bool gpu_stream_sync(gpu_stream_t stream)
 	return GPU_CHECK(gpuStreamSynchronize(to_stream(stream)));
 }
 
+bool gpu_stream_wait_event(gpu_stream_t stream, gpu_event_t ev)
+{
+	return GPU_CHECK(gpuStreamWaitEvent(to_stream(stream), reinterpret_cast<gpuEvent_t>(ev), 0));
+}
+
 bool gpu_device_sync()
 {
 	return GPU_CHECK(gpuDeviceSynchronize());
+}
+
+bool gpu_peer_can_access(int dev, int peer, bool* can_access)
+{
+	int flag = 0;
+	if (!GPU_CHECK(gpuDeviceCanAccessPeer(&flag, dev, peer)))
+	{
+		if (can_access)
+			*can_access = false;
+		return false;
+	}
+	if (can_access)
+		*can_access = (flag != 0);
+	return true;
+}
+
+bool gpu_peer_enable(int dev, int peer)
+{
+	if (!GPU_CHECK(gpuSetDevice(dev)))
+		return false;
+	gpuError_t err = gpuDeviceEnablePeerAccess(peer, 0);
+	if (err == gpuSuccess || err == gpuErrorPeerAccessAlreadyEnabled)
+	{
+		if (err != gpuSuccess)
+			(void)gpuGetLastError();
+		return true;
+	}
+	return GPU_CHECK(err);
+}
+
+bool gpu_memcpy_peer_async(void* dst, int dst_dev, const void* src, int src_dev, size_t bytes, gpu_stream_t stream)
+{
+	return GPU_CHECK(gpuMemcpyPeerAsync(dst, dst_dev, src, src_dev, bytes, to_stream(stream)));
 }
 
 bool gpu_event_create(gpu_event_t* ev)
 {
 	gpuEvent_t e = 0;
 	bool ok = GPU_CHECK(gpuEventCreate(&e));
+	*ev = reinterpret_cast<gpu_event_t>(e);
+	return ok;
+}
+
+bool gpu_event_create_fast(gpu_event_t* ev)
+{
+	gpuEvent_t e = 0;
+	bool ok = GPU_CHECK(gpuEventCreateWithFlags(&e, gpuEventDisableTiming));
 	*ev = reinterpret_cast<gpu_event_t>(e);
 	return ok;
 }

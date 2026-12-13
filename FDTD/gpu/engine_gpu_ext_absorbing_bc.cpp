@@ -164,32 +164,77 @@ bool Engine_GPU_Ext_AbsorbingBC::CollectCurrReadEdges(std::vector<VoltEdge>& out
 bool Engine_GPU_Ext_AbsorbingBC::Upload(std::string& err)
 {
 	FreeDevice();
+	const unsigned int ny = (unsigned)m_Op_ABC->m_ny;
 	const unsigned int n0 = m_Op_ABC->m_numLines[0], n1 = m_Op_ABC->m_numLines[1];
-	const size_t n = (size_t)n0 * n1;
+	gpu_abc_sheet s;
+	s.ny = ny;
+	for (int a = 0; a < 3; ++a)
+		s.start[a] = m_Op_ABC->m_sheetX0[a];
+	unsigned int i0 = 0, i1 = n0, j0 = 0, j1 = n1;
+	if (ny == 0)
+	{
+		if (!m_Eng_GPU->OwnsGlobalX(s.start[0]))
+			return true;
+		s.start[0] = m_Eng_GPU->GlobalToLocalX(s.start[0]);
+	}
+	else if (ny == 1)
+	{
+		// nyP = 2 (z), nyPP = 0 (x): clip j along x to owned slab [x0, x1)
+		const unsigned int gx_start = s.start[0];
+		const unsigned int gx_end = gx_start + n1;
+		const unsigned int lo = gx_start > m_Eng_GPU->GetSlabX0() ? gx_start : m_Eng_GPU->GetSlabX0();
+		const unsigned int hi = gx_end < m_Eng_GPU->GetSlabX1() ? gx_end : m_Eng_GPU->GetSlabX1();
+		if (lo >= hi)
+			return true;
+		j0 = lo - gx_start;
+		j1 = hi - gx_start;
+		s.start[0] = m_Eng_GPU->GlobalToLocalX(lo);
+		if (m_super_abs)
+		{
+			s.curr_num[0] = (n0 > 0) ? (n0 - 1) : 0;
+			s.curr_num[1] = (hi < gx_end) ? (hi - lo) : (hi - lo > 0 ? hi - lo - 1 : 0);
+		}
+	}
+	else
+	{
+		// ny == 2: nyP = 0 (x), nyPP = 1 (y): clip i along x to owned slab [x0, x1)
+		const unsigned int gx_start = s.start[0];
+		const unsigned int gx_end = gx_start + n0;
+		const unsigned int lo = gx_start > m_Eng_GPU->GetSlabX0() ? gx_start : m_Eng_GPU->GetSlabX0();
+		const unsigned int hi = gx_end < m_Eng_GPU->GetSlabX1() ? gx_end : m_Eng_GPU->GetSlabX1();
+		if (lo >= hi)
+			return true;
+		i0 = lo - gx_start;
+		i1 = hi - gx_start;
+		s.start[0] = m_Eng_GPU->GlobalToLocalX(lo);
+		if (m_super_abs)
+		{
+			s.curr_num[0] = (hi < gx_end) ? (hi - lo) : (hi - lo > 0 ? hi - lo - 1 : 0);
+			s.curr_num[1] = (n1 > 0) ? (n1 - 1) : 0;
+		}
+	}
+	const unsigned int fn0 = i1 - i0, fn1 = j1 - j0;
+	const size_t n = (size_t)fn0 * fn1;
 	std::vector<float> k1P(n), k1PP(n), k2P, k2PP;
 	if (m_super_abs)
 	{
 		k2P.resize(n);
 		k2PP.resize(n);
 	}
-	for (unsigned int i = 0; i < n0; ++i)
-		for (unsigned int j = 0; j < n1; ++j)
+	for (unsigned int i = 0; i < fn0; ++i)
+		for (unsigned int j = 0; j < fn1; ++j)
 		{
-			const size_t t = (size_t)i * n1 + j;
-			k1P[t] = m_Op_ABC->m_K1_nyP(i, j);
-			k1PP[t] = m_Op_ABC->m_K1_nyPP(i, j);
+			const size_t t = (size_t)i * fn1 + j;
+			k1P[t] = m_Op_ABC->m_K1_nyP(i0 + i, j0 + j);
+			k1PP[t] = m_Op_ABC->m_K1_nyPP(i0 + i, j0 + j);
 			if (m_super_abs)
 			{
-				k2P[t] = m_Op_ABC->m_K2_nyP(i, j);
-				k2PP[t] = m_Op_ABC->m_K2_nyPP(i, j);
+				k2P[t] = m_Op_ABC->m_K2_nyP(i0 + i, j0 + j);
+				k2PP[t] = m_Op_ABC->m_K2_nyPP(i0 + i, j0 + j);
 			}
 		}
-	gpu_abc_sheet s;
-	s.ny = (unsigned)m_Op_ABC->m_ny;
-	for (int a = 0; a < 3; ++a)
-		s.start[a] = m_Op_ABC->m_sheetX0[a];
-	s.num[0] = n0;
-	s.num[1] = n1;
+	s.num[0] = fn0;
+	s.num[1] = fn1;
 	s.normal_positive = m_Op_ABC->m_normalSignPositive;
 	s.super_abs = m_super_abs;
 	s.k1_nyP = k1P.data();
@@ -207,14 +252,14 @@ bool Engine_GPU_Ext_AbsorbingBC::Upload(std::string& err)
 		const char* xyz = "xyz";
 		std::cout << "GPU engine: AbsorbingBC (" << (m_super_abs ? "MUR_1ST_SA" : "MUR_1ST") << "): normal "
 				  << (s.normal_positive ? "+" : "-") << xyz[s.ny] << " at line " << s.start[s.ny] << ", "
-				  << n0 << " x " << n1 << " values" << std::endl;
+				  << fn0 << " x " << fn1 << " values" << std::endl;
 	}
 	return true;
 }
 
 void Engine_GPU_Ext_AbsorbingBC::DoPreVoltageUpdates()
 {
-	if (m_Eng_GPU->Failed())
+	if (!m_abc || m_Eng_GPU->Failed())
 		return;
 	if (!gpu_abc_volt_pre(m_abc, m_Eng_GPU->GetDeviceVolt(), m_Eng_GPU->GetStream()))
 		m_Eng_GPU->Fail(std::string("AbsorbingBC (pre voltage update): ") + gpu_status_message());
@@ -222,7 +267,7 @@ void Engine_GPU_Ext_AbsorbingBC::DoPreVoltageUpdates()
 
 void Engine_GPU_Ext_AbsorbingBC::DoPostVoltageUpdates()
 {
-	if (m_Eng_GPU->Failed())
+	if (!m_abc || m_Eng_GPU->Failed())
 		return;
 	if (!gpu_abc_volt_post(m_abc, m_Eng_GPU->GetDeviceVolt(), m_Eng_GPU->GetStream()))
 		m_Eng_GPU->Fail(std::string("AbsorbingBC (post voltage update): ") + gpu_status_message());
@@ -230,7 +275,7 @@ void Engine_GPU_Ext_AbsorbingBC::DoPostVoltageUpdates()
 
 void Engine_GPU_Ext_AbsorbingBC::Apply2Voltages()
 {
-	if (m_Eng_GPU->Failed())
+	if (!m_abc || m_Eng_GPU->Failed())
 		return;
 	if (!gpu_abc_volt_apply(m_abc, m_Eng_GPU->GetDeviceVolt(), m_Eng_GPU->GetStream()))
 		m_Eng_GPU->Fail(std::string("AbsorbingBC (voltage apply): ") + gpu_status_message());
@@ -238,7 +283,7 @@ void Engine_GPU_Ext_AbsorbingBC::Apply2Voltages()
 
 void Engine_GPU_Ext_AbsorbingBC::DoPreCurrentUpdates()
 {
-	if (!m_super_abs || m_Eng_GPU->Failed())
+	if (!m_abc || !m_super_abs || m_Eng_GPU->Failed())
 		return;
 	if (!gpu_abc_curr_pre(m_abc, m_Eng_GPU->GetDeviceCurr(), m_Eng_GPU->GetStream()))
 		m_Eng_GPU->Fail(std::string("AbsorbingBC (pre current update): ") + gpu_status_message());
@@ -246,7 +291,7 @@ void Engine_GPU_Ext_AbsorbingBC::DoPreCurrentUpdates()
 
 void Engine_GPU_Ext_AbsorbingBC::DoPostCurrentUpdates()
 {
-	if (!m_super_abs || m_Eng_GPU->Failed())
+	if (!m_abc || !m_super_abs || m_Eng_GPU->Failed())
 		return;
 	if (!gpu_abc_curr_post(m_abc, m_Eng_GPU->GetDeviceCurr(), m_Eng_GPU->GetStream()))
 		m_Eng_GPU->Fail(std::string("AbsorbingBC (post current update): ") + gpu_status_message());
@@ -254,7 +299,7 @@ void Engine_GPU_Ext_AbsorbingBC::DoPostCurrentUpdates()
 
 void Engine_GPU_Ext_AbsorbingBC::Apply2Current()
 {
-	if (!m_super_abs || m_Eng_GPU->Failed())
+	if (!m_abc || !m_super_abs || m_Eng_GPU->Failed())
 		return;
 	if (!gpu_abc_curr_apply(m_abc, m_Eng_GPU->GetDeviceCurr(), m_Eng_GPU->GetStream()))
 		m_Eng_GPU->Fail(std::string("AbsorbingBC (current apply): ") + gpu_status_message());

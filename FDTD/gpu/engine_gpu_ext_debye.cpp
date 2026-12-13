@@ -83,7 +83,19 @@ bool Engine_GPU_Ext_Debye::Upload(std::string& err)
 		m_debye = gpu_debye_create(0, 0, NULL, NULL, NULL, NULL, m_Eng_GPU->GetStream());
 		return m_debye != NULL;
 	}
-	const size_t total = 3 * (size_t)cells;
+	unsigned int** pos = m_Op_Deb->m_LM_pos[0];
+	std::vector<unsigned> owned_cells;
+	owned_cells.reserve(cells);
+	for (unsigned i = 0; i < cells; ++i)
+		if (m_Eng_GPU->OwnsGlobalX(pos[0][i]))
+			owned_cells.push_back(i);
+	const unsigned fcells = (unsigned)owned_cells.size();
+	if (fcells == 0)
+	{
+		m_debye = gpu_debye_create(0, 0, NULL, NULL, NULL, NULL, m_Eng_GPU->GetStream());
+		return m_debye != NULL;
+	}
+	const size_t total = 3 * (size_t)fcells;
 	if (total > 0xFFFFFFFFu)
 	{
 		err = "too many Debye cells for the GPU engine";
@@ -94,19 +106,20 @@ bool Engine_GPU_Ext_Debye::Upload(std::string& err)
 	std::vector<float> solve(count);
 	std::vector<float> relax((size_t)poles * count);
 	std::vector<float> drive((size_t)poles * count);
-	unsigned int** pos = m_Op_Deb->m_LM_pos[0];
 	for (unsigned n = 0; n < 3; ++n)
 	{
-		for (unsigned i = 0; i < cells; ++i)
+		for (unsigned idx = 0; idx < fcells; ++idx)
 		{
-			const unsigned x = pos[0][i], y = pos[1][i], z = pos[2][i];
-			if (x >= g.nx || y >= g.ny || z >= g.nz)
+			const unsigned i = owned_cells[idx];
+			const unsigned lx = m_Eng_GPU->GlobalToLocalX(pos[0][i]);
+			const unsigned y = pos[1][i], z = pos[2][i];
+			if (lx >= g.nx || y >= g.ny || z >= g.nz)
 			{
 				err = "Debye cell " + std::to_string(i) + " lies outside the grid";
 				return false;
 			}
-			const unsigned e = n * cells + i;
-			target[e] = gpu_core_index(g, n, x, y, z);
+			const unsigned e = n * fcells + idx;
+			target[e] = gpu_core_index(g, n, lx, y, z);
 			solve[e] = m_Op_Deb->v_solve_ADE[n][i];
 			for (unsigned o = 0; o < poles; ++o)
 			{

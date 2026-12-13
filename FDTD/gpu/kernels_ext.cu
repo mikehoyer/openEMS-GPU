@@ -1014,7 +1014,9 @@ gpu_mur* gpu_mur_create(const gpu_core_grid& g, const gpu_mur_face& f, gpu_strea
 		return NULL;
 	}
 	const unsigned nP = (f.ny + 1) % 3, nPP = (f.ny + 2) % 3;
-	if (f.line >= lines[f.ny] || f.shift >= lines[f.ny] || f.num[0] != lines[nP] || f.num[1] != lines[nPP]
+	if (f.line >= lines[f.ny] || f.shift >= lines[f.ny]
+		|| f.start[0] > lines[nP] || f.num[0] > lines[nP] - f.start[0]
+		|| f.start[1] > lines[nPP] || f.num[1] > lines[nPP] - f.start[1]
 		|| (size_t)f.num[0] * f.num[1] == 0 || (size_t)f.num[0] * f.num[1] > 0xFFFFFFFFu)
 	{
 		GPU_CHECK(gpuErrorInvalidValue);
@@ -1034,7 +1036,7 @@ gpu_mur* gpu_mur_create(const gpu_core_grid& g, const gpu_mur_face& f, gpu_strea
 	geo.n1 = f.num[1];
 	geo.count = f.num[0] * f.num[1];
 	geo.comp = comp;
-	geo.line0 = f.line * stride[f.ny];
+	geo.line0 = f.line * stride[f.ny] + f.start[0] * stride[nP] + f.start[1] * stride[nPP];
 	geo.dshift = ((long long)f.shift - (long long)f.line) * (long long)stride[f.ny];
 	geo.sP = stride[nP];
 	geo.sPP = stride[nPP];
@@ -1163,7 +1165,14 @@ gpu_abc* gpu_abc_create(const gpu_core_grid& g, const gpu_abc_sheet& sheet, gpu_
 		return NULL;
 	}
 	const unsigned v_shift = sheet.normal_positive ? (v_line + 1) : (v_line - 1);
-	const bool has_curr = sheet.super_abs && sheet.num[0] > 1 && sheet.num[1] > 1;
+	const unsigned cn0 = sheet.curr_num[0] ? sheet.curr_num[0] : (sheet.num[0] > 0 ? sheet.num[0] - 1 : 0);
+	const unsigned cn1 = sheet.curr_num[1] ? sheet.curr_num[1] : (sheet.num[1] > 0 ? sheet.num[1] - 1 : 0);
+	if (cn0 > sheet.num[0] || cn1 > sheet.num[1])
+	{
+		GPU_CHECK(gpuErrorInvalidValue);
+		return NULL;
+	}
+	const bool has_curr = sheet.super_abs && cn0 > 0 && cn1 > 0;
 	unsigned i_line = 0, i_shift = 0;
 	if (has_curr)
 	{
@@ -1219,9 +1228,9 @@ gpu_abc* gpu_abc_create(const gpu_core_grid& g, const gpu_abc_sheet& sheet, gpu_
 	if (has_curr)
 	{
 		abc->gi = abc->gv;
-		abc->gi.n0 = sheet.num[0] - 1;
-		abc->gi.n1 = sheet.num[1] - 1;
-		abc->gi.count = (sheet.num[0] - 1) * (sheet.num[1] - 1);
+		abc->gi.n0 = cn0;
+		abc->gi.n1 = cn1;
+		abc->gi.count = cn0 * cn1;
 		abc->gi.line0 = base_t + (size_t)i_line * stride[ny];
 		abc->gi.dshift = ((long long)i_shift - (long long)i_line) * (long long)stride[ny];
 	}

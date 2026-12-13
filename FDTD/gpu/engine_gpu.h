@@ -183,6 +183,17 @@ public:
 	bool GraphCapturing() const {return m_graph_capturing;}
 	const unsigned int* GetDeviceTS() const {return m_d_ts;}
 	unsigned int GetGraphTSOffset() const {return m_graph_ts_offset;}
+	bool IsMultiGPU() const {return !m_mgpu_peers.empty() || m_is_mgpu_peer;}
+	bool IsMultiGPUPeer() const {return m_is_mgpu_peer;}
+	unsigned int GetSlabX0() const {return m_slab_x0;}
+	unsigned int GetSlabX1() const {return m_slab_x1;}
+	unsigned int GetSlabXOffset() const {return m_slab_x_offset;}
+	unsigned int GetSlabLeftHalo() const {return m_slab_left_halo;}
+	unsigned int GetSlabRightHalo() const {return m_slab_right_halo;}
+	bool OwnsGlobalX(unsigned int gx) const {return gx >= m_slab_x0 && gx < m_slab_x1;}
+	unsigned int GlobalToLocalX(unsigned int gx) const {return gx - m_slab_x_offset;}
+	const std::vector<Engine_GPU*>& GetMultiGPUPeers() const {return m_mgpu_peers;}
+	const std::vector<Engine_Extension*>& GetExtensions() const {return m_Eng_exts;}
 
 	//! How the host mirror (volt_ptr/curr_ptr) is kept up to date.
 	/*!
@@ -287,10 +298,22 @@ public:
 	bool DownloadFields(float* volt, float* curr) const;
 
 protected:
-	Engine_GPU(const Operator_Multithread* op, gpu_stream_t shared_stream = NULL, int shared_device = -1);
+	struct SlabConfig
+	{
+		int device;
+		unsigned int x0, x1;
+		unsigned int left_halo, right_halo;
+		bool is_peer;
+		bool fused2;
+	};
+	Engine_GPU(const Operator_Multithread* op, gpu_stream_t shared_stream = NULL, int shared_device = -1,
+			   const SlabConfig* slab = NULL);
+	static Engine_GPU* NewSlab(const Operator_Multithread* op, const SlabConfig& slab, std::string& err);
 
 	bool Setup(std::string& err);
-	bool SetupDevice(std::string& err);
+	bool SetupDevice(std::string& err, std::vector<int>* mgpu_chosen = NULL,
+					 std::vector<gpu_device_info>* mgpu_devs = NULL);
+	bool SetupMultiGPU(const std::vector<int>& chosen, const std::vector<gpu_device_info>& devs, std::string& err);
 	bool SetupCMG(std::string& err);
 	bool UploadCoefficients(std::string& err);
 	bool UploadCompressed(std::string& err);
@@ -313,6 +336,7 @@ protected:
 	bool UpdateFootprint();
 	//! Queue the copy of a whole field (0 volt, 1 curr) into the mirror.
 	bool QueueFieldCopy(int f) const;
+	bool QueueFieldCopyRank(int f, float* host_dst) const;
 	void PrintMirrorStats() const;
 
 	size_t MirrorIndex(unsigned int n, unsigned int x, unsigned int y, unsigned int z) const
@@ -338,6 +362,11 @@ protected:
 	bool StepFused2(bool capturing);
 	bool StepFused1(bool capturing);
 	bool StepSplit(bool capturing);
+	bool StepMultiGPU();
+	bool StepMultiGPUFused(bool two_step);
+	void ExchangeVHalo();
+	void ExchangeIHalo();
+	void ExchangeFusedHalo();
 	bool StepVoltHalf(bool capturing);
 	bool StepCurrHalf(bool capturing);
 	void SyncCMGToBase();
@@ -451,6 +480,40 @@ protected:
 
 	//! Extensions accepted by New() whose device update is not in this build.
 	std::vector<std::string> m_pending;
+
+	// Multi-GPU Cartesian x-slab state (opt-in via --gpu-device=0,1 or all).
+	unsigned int m_slab_x0, m_slab_x1;
+	unsigned int m_slab_left_halo, m_slab_right_halo;
+	unsigned int m_slab_x_offset;
+	bool m_is_mgpu_peer;
+	bool m_has_slab_cfg;
+	SlabConfig m_slab_cfg;
+	std::vector<Engine_GPU*> m_mgpu_peers;
+	gpu_stream_t m_halo_stream;
+	bool m_halo_stream_valid;
+	gpu_event_t m_ev_v_ready;
+	gpu_event_t m_ev_i_ready;
+	gpu_event_t m_ev_v_halo_done;
+	gpu_event_t m_ev_i_halo_done;
+	std::vector<bool> m_peer_p2p;
+	std::vector<float*> m_stage_v;
+	std::vector<float*> m_stage_i;
+	bool m_mgpu_fused2;
+	std::vector<unsigned int> m_mgpu_cuts;
+	struct UPMLHaloPair
+	{
+		unsigned int l_slab, r_slab;
+		unsigned int lr_l_x, lr_r_x, lr_nx;	//!< L->R planes
+		unsigned int rl_r_x, rl_l_x, rl_nx;	//!< R->L planes
+		size_t plane_elems;
+	};
+	std::vector<std::vector<UPMLHaloPair> > m_upml_halo_pairs;
+	std::vector<float*> m_stage_lr[2];
+	std::vector<float*> m_stage_rl[2];
+	int m_mgpu_stage_phase;
+	bool m_mgpu_i_halo_pending;
+	bool m_mgpu_v_halo_pending;
+	std::vector<unsigned int> m_rank_list[2];
 };
 
 #endif // ENGINE_GPU_H

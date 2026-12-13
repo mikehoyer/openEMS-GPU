@@ -299,9 +299,10 @@ void openEMS::collectCommandLineArguments()
 		(
 			"gpu-device",
 			po::value<std::string>()->default_value(gpu_device_default),
-			"GPU for --engine=gpu: a device index, pci:BB[:DD], or auto "
-			"(the first GPU that drives no display); the environment "
-			"variable OPENEMS_GPU_DEVICE replaces the default"
+			"GPU(s) for --engine=gpu: a device index, pci:BB[:DD], auto "
+			"(the first GPU that drives no display), a comma-separated list "
+			"(e.g. 0,1) for multi-GPU Cartesian domain decomposition, or all; "
+			"the environment variable OPENEMS_GPU_DEVICE replaces the default"
 		)
 		(
 			"numThreads",

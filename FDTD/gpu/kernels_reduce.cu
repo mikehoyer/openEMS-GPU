@@ -67,17 +67,17 @@ __device__ void block_tree(double* s, double* t, unsigned tid, unsigned n)
 	}
 }
 
-// Sums over n < 3, i < nx-1, j < ny-1, k < nz-1, the cells the CPU loop
-// visits. Row r enumerates (n,i,j) as r = (n*(nx-1) + i)*(ny-1) + j.
+// Sums over n < 3, i in [i_begin, i_begin+nxm), j < ny-1, k < nz-1.
+// Row r enumerates (n, i_rel, j) as r = (n*nxm + i_rel)*(ny-1) + j.
 __global__ void __launch_bounds__(RED_THREADS)
-k_energy_partial(unsigned nx, unsigned ny, unsigned nz, unsigned nzp, size_t rows,
+k_energy_partial(unsigned nx, unsigned i_begin, unsigned nxm, unsigned ny, unsigned nz, unsigned nzp, size_t rows,
 				 const float* __restrict__ volt, const float* __restrict__ curr,
 				 double* __restrict__ partial)
 {
 	__shared__ double s_e[RED_THREADS];
 	__shared__ double s_h[RED_THREADS];
 	const unsigned tid = threadIdx.y * RED_BX + threadIdx.x;
-	const unsigned nxm = nx - 1, nym = ny - 1;
+	const unsigned nym = ny - 1;
 	const unsigned kend = nz - 1;
 	const bool rows32 = rows <= 0xffffffffu;
 
@@ -100,7 +100,7 @@ k_energy_partial(unsigned nx, unsigned ny, unsigned nz, unsigned nzp, size_t row
 			n = q / nxm;
 			i = q - n * nxm;
 		}
-		const size_t base = ((n * nx + i) * ny + j) * nzp;
+		const size_t base = ((n * nx + (i_begin + i)) * ny + j) * nzp;
 		for (unsigned k = threadIdx.x; k < kend; k += RED_BX)
 		{
 			const float v = volt[base + k];
@@ -150,7 +150,9 @@ k_energy_final(unsigned blocks, const double* __restrict__ partial, double* __re
 struct gpu_energy_ws
 {
 	gpu_core_grid g;
-	size_t rows;		// 3*(nx-1)*(ny-1), 0 if the grid has no cell
+	unsigned i_begin;
+	unsigned nxm;
+	size_t rows;		// 3*nxm*(ny-1), 0 if the grid has no cell
 	unsigned blocks;	// pass-1 blocks
 	double* d_partial;	// [2*blocks]: E sums, then H sums
 	double* d_result;	// [2]
@@ -159,9 +161,9 @@ struct gpu_energy_ws
 	size_t bytes;
 };
 
-gpu_energy_ws* gpu_energy_create(const gpu_core_grid& g)
+gpu_energy_ws* gpu_energy_create_range(const gpu_core_grid& g, unsigned i_begin, unsigned i_end)
 {
-	if (g.nzp < g.nz || g.nzp % GPU_CORE_ZPAD != 0)
+	if (g.nzp < g.nz || g.nzp % GPU_CORE_ZPAD != 0 || i_begin > i_end || i_end > g.nx)
 	{
 		GPU_CHECK(gpuErrorInvalidValue);
 		return NULL;
@@ -173,7 +175,9 @@ gpu_energy_ws* gpu_energy_create(const gpu_core_grid& g)
 		return NULL;
 	}
 	w->g = g;
-	w->rows = (g.nx > 1 && g.ny > 1 && g.nz > 1) ? (size_t)3 * (g.nx - 1) * (g.ny - 1) : 0;
+	w->i_begin = i_begin;
+	w->nxm = i_end - i_begin;
+	w->rows = (w->nxm > 0 && g.ny > 1 && g.nz > 1) ? (size_t)3 * w->nxm * (g.ny - 1) : 0;
 	size_t groups = (w->rows + RED_BY - 1) / RED_BY;
 	w->blocks = groups < RED_MAX_BLOCKS ? (unsigned)groups : RED_MAX_BLOCKS;
 	if (w->blocks == 0)
@@ -199,6 +203,11 @@ gpu_energy_ws* gpu_energy_create(const gpu_core_grid& g)
 		}
 	}
 	return w;
+}
+
+gpu_energy_ws* gpu_energy_create(const gpu_core_grid& g)
+{
+	return gpu_energy_create_range(g, 0, g.nx > 0 ? g.nx - 1 : 0);
 }
 
 void gpu_energy_destroy(gpu_energy_ws* w)
@@ -235,8 +244,8 @@ bool gpu_energy_sum(gpu_energy_ws* w, const float* volt, const float* curr, doub
 		return true;	// no cell: the CPU loop adds nothing either
 	const gpu_core_grid& g = w->g;
 	dim3 block(RED_BX, RED_BY, 1);
-	k_energy_partial<<<w->blocks, block, 0, to_stream(stream)>>>(g.nx, g.ny, g.nz, g.nzp, w->rows, volt, curr,
-																w->d_partial);
+	k_energy_partial<<<w->blocks, block, 0, to_stream(stream)>>>(g.nx, w->i_begin, w->nxm, g.ny, g.nz, g.nzp, w->rows,
+																volt, curr, w->d_partial);
 	if (!GPU_CHECK_LAUNCH())
 		return false;
 	k_energy_final<<<1, RED_FINAL_THREADS, 0, to_stream(stream)>>>(w->blocks, w->d_partial, w->d_result);

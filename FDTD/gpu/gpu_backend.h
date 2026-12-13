@@ -89,13 +89,21 @@ bool gpu_memcpy_d2d(void* dst, const void* src, size_t bytes, gpu_stream_t strea
 bool gpu_memset(void* dptr, int value, size_t bytes, gpu_stream_t stream);
 
 bool gpu_stream_create(gpu_stream_t* stream);
+bool gpu_stream_create_nonblocking(gpu_stream_t* stream);
 bool gpu_stream_destroy(gpu_stream_t stream);
 bool gpu_stream_sync(gpu_stream_t stream);
+bool gpu_stream_wait_event(gpu_stream_t stream, gpu_event_t ev);
 bool gpu_device_sync();
+
+// Peer-to-peer multi-GPU access and async peer copies.
+bool gpu_peer_can_access(int dev, int peer, bool* can_access);
+bool gpu_peer_enable(int dev, int peer);
+bool gpu_memcpy_peer_async(void* dst, int dst_dev, const void* src, int src_dev, size_t bytes, gpu_stream_t stream);
 
 // Timing events: recorded on a stream, they take the time at which the work
 // queued before them is done.
 bool gpu_event_create(gpu_event_t* ev);
+bool gpu_event_create_fast(gpu_event_t* ev);
 bool gpu_event_destroy(gpu_event_t ev);
 bool gpu_event_record(gpu_event_t ev, gpu_stream_t stream);
 // Milliseconds from start to stop; both must have completed.
@@ -299,6 +307,12 @@ bool gpu_core_update_volt(const gpu_core_grid& g, float* volt, const float* curr
 						  gpu_stream_t stream, const gpu_upml* upml = 0);
 bool gpu_core_update_curr(const gpu_core_grid& g, float* curr, const float* volt, const gpu_core_coeff& c,
 						  gpu_stream_t stream, const gpu_upml* upml = 0);
+bool gpu_core_update_volt_range(const gpu_core_grid& g, unsigned i_begin, unsigned i_end,
+								float* volt, const float* curr, const gpu_core_coeff& c,
+								gpu_stream_t stream, const gpu_upml* upml = 0);
+bool gpu_core_update_curr_range(const gpu_core_grid& g, unsigned i_begin, unsigned i_end,
+								float* curr, const float* volt, const gpu_core_coeff& c,
+								gpu_stream_t stream, const gpu_upml* upml = 0);
 // The same with coefficient arrays: vv and vi for the voltages, ii and iv
 // for the currents.
 bool gpu_core_update_volt(const gpu_core_grid& g, float* volt, const float* curr,
@@ -319,6 +333,8 @@ size_t gpu_upml_bytes_needed_ex(unsigned count, const gpu_upml_slab* slabs,
 								bool double_buffer_volt, bool double_buffer_curr);
 bool gpu_upml_download_flux_phase(const gpu_upml* upml, unsigned s, int volt_phase, int curr_phase,
 								  float* volt_flux, float* curr_flux, gpu_stream_t stream);
+float* gpu_upml_flux_ptr(const gpu_upml* upml, int half, int phase, unsigned s, unsigned comp, unsigned x_rel);
+bool gpu_upml_slab_box(const gpu_upml* upml, unsigned s, unsigned start[3], unsigned num[3]);
 bool gpu_core_step_fused(const gpu_core_grid& g,
 						 const float* volt_in, float* volt_out,
 						 const float* curr_in, float* curr_out,
@@ -474,10 +490,17 @@ struct gpu_mur_face
 	unsigned ny;			// normal axis, 0..2
 	unsigned line;			// the face line on axis ny
 	unsigned shift;			// its neighbour line
-	unsigned num[2];		// lines along nyP and nyPP (the full grid)
+	unsigned start[2];		// starting index along nyP and nyPP (0 for full face)
+	unsigned num[2];		// lines along nyP and nyPP
 	// host arrays [num0][num1], b fastest (Operator_Ext_Mur_ABC's ArrayIJ)
 	const float* coeff_nyP;
 	const float* coeff_nyPP;
+
+	gpu_mur_face() : ny(0), line(0), shift(0), coeff_nyP(0), coeff_nyPP(0)
+	{
+		start[0] = start[1] = 0;
+		num[0] = num[1] = 0;
+	}
 };
 struct gpu_mur;	// opaque: the coefficients and the state of one face
 
@@ -515,6 +538,7 @@ struct gpu_abc_sheet
 	unsigned ny;			// normal axis, 0..2
 	unsigned start[3];		// sheet bounding-box start indices
 	unsigned num[2];		// lines along nyP and nyPP
+	unsigned curr_num[2];	// optional super_abs current extent (0 = num - 1)
 	bool normal_positive;	// shift direction (+1 vs -1)
 	bool super_abs;			// true for MUR_1ST_SA, false for MUR_1ST
 	// host arrays [num0][num1], b fastest (Operator_Ext_Absorbing_BC's ArrayIJ)
@@ -522,6 +546,13 @@ struct gpu_abc_sheet
 	const float* k1_nyPP;
 	const float* k2_nyP;	// required when super_abs is true
 	const float* k2_nyPP;
+
+	gpu_abc_sheet() : ny(0), normal_positive(false), super_abs(false), k1_nyP(0), k1_nyPP(0), k2_nyP(0), k2_nyPP(0)
+	{
+		start[0] = start[1] = start[2] = 0;
+		num[0] = num[1] = 0;
+		curr_num[0] = curr_num[1] = 0;
+	}
 };
 struct gpu_abc;	// opaque: coefficients and state of one local ABC sheet
 
@@ -681,6 +712,7 @@ bool gpu_cmg_interp_curr(const gpu_cmg* cmg, const gpu_core_grid& g_base, float*
 struct gpu_energy_ws;	// opaque: the partial sums and the result buffers
 
 gpu_energy_ws* gpu_energy_create(const gpu_core_grid& g);	// NULL on failure
+gpu_energy_ws* gpu_energy_create_range(const gpu_core_grid& g, unsigned i_begin, unsigned i_end);
 void gpu_energy_destroy(gpu_energy_ws* ws);
 size_t gpu_energy_device_bytes(const gpu_energy_ws* ws);
 unsigned gpu_energy_blocks(const gpu_energy_ws* ws);		// pass-1 blocks

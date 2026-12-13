@@ -698,8 +698,8 @@ int main(int argc, char* argv[])
 	bad.ny = 3;
 	CHECK(!gpu_mur_create(g, bad, 0), "axis 3 is rejected");
 	bad = f;
-	bad.num[1] = 5;
-	CHECK(!gpu_mur_create(g, bad, 0), "a face that does not span the grid is rejected");
+	bad.num[1] = 7;
+	CHECK(!gpu_mur_create(g, bad, 0), "a face that leaves the grid is rejected");
 	bad = f;
 	bad.line = 4;
 	CHECK(!gpu_mur_create(g, bad, 0), "a line outside the grid is rejected");

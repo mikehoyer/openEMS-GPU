@@ -23,7 +23,7 @@
 #include <iostream>
 #include <vector>
 
-Engine_GPU_Ext_Mur::Engine_GPU_Ext_Mur(Operator_Ext_Mur_ABC* op_ext) : Engine_GPU_Extension(op_ext)
+Engine_GPU_Ext_Mur::Engine_GPU_Ext_Mur(Operator_Ext_Mur_ABC* op_ext, bool quiet) : Engine_GPU_Extension(op_ext)
 {
 	// Engine_Ext_Mur_ABC keeps the default priority (Engine_Extension).
 	m_Op_mur = op_ext;
@@ -51,9 +51,10 @@ Engine_GPU_Ext_Mur::Engine_GPU_Ext_Mur(Operator_Ext_Mur_ABC* op_ext) : Engine_GP
 	{
 		m_start_TS = maxDelay + m_Op_mur->m_Op->GetExcitationSignal()->GetLength() + 10;
 		// the CPU's warning text after the class name (tests match it)
-		std::cerr << "Engine_GPU_Ext_Mur: Warning: Excitation inside the Mur-ABC #" << ny << "-" << (int)(lineNr>0)
-				  << " found!!!!  Mur-ABC will be switched on after excitation is done at " << m_start_TS
-				  << " timesteps!!! " << std::endl;
+		if (!quiet)
+			std::cerr << "Engine_GPU_Ext_Mur: Warning: Excitation inside the Mur-ABC #" << ny << "-" << (int)(lineNr>0)
+					  << " found!!!!  Mur-ABC will be switched on after excitation is done at " << m_start_TS
+					  << " timesteps!!! " << std::endl;
 	}
 }
 
@@ -134,20 +135,54 @@ bool Engine_GPU_Ext_Mur::CollectVoltReadEdges(std::vector<VoltEdge>& out) const
 bool Engine_GPU_Ext_Mur::Upload(std::string& err)
 {
 	FreeDevice();
+	const unsigned int ny = (unsigned)m_Op_mur->m_ny;
 	const unsigned int n0 = m_Op_mur->m_numLines[0], n1 = m_Op_mur->m_numLines[1];
-	std::vector<float> cP((size_t)n0 * n1), cPP((size_t)n0 * n1);
-	for (unsigned int i = 0; i < n0; ++i)
-		for (unsigned int j = 0; j < n1; ++j)
-		{
-			cP[(size_t)i * n1 + j] = m_Op_mur->m_Mur_Coeff_nyP(i, j);
-			cPP[(size_t)i * n1 + j] = m_Op_mur->m_Mur_Coeff_nyPP(i, j);
-		}
 	gpu_mur_face f;
-	f.ny = (unsigned)m_Op_mur->m_ny;
-	f.line = m_Op_mur->m_LineNr;
-	f.shift = (unsigned)m_Op_mur->m_LineNr_Shift;
-	f.num[0] = n0;
-	f.num[1] = n1;
+	f.ny = ny;
+	unsigned int i0 = 0, i1 = n0, j0 = 0, j1 = n1;
+	if (ny == 0)
+	{
+		if (!m_Eng_GPU->OwnsGlobalX(m_Op_mur->m_LineNr))
+			return true;
+		f.line = m_Eng_GPU->GlobalToLocalX(m_Op_mur->m_LineNr);
+		f.shift = m_Eng_GPU->GlobalToLocalX((unsigned)m_Op_mur->m_LineNr_Shift);
+		f.start[0] = 0;
+		f.start[1] = 0;
+	}
+	else if (ny == 1)
+	{
+		// nyP = 2 (z), nyPP = 0 (x): clip j along x to owned slab [x0, x1)
+		f.line = m_Op_mur->m_LineNr;
+		f.shift = (unsigned)m_Op_mur->m_LineNr_Shift;
+		j0 = m_Eng_GPU->GetSlabX0();
+		j1 = m_Eng_GPU->GetSlabX1() < n1 ? m_Eng_GPU->GetSlabX1() : n1;
+		if (j0 >= j1)
+			return true;
+		f.start[0] = 0;
+		f.start[1] = m_Eng_GPU->GlobalToLocalX(j0);
+	}
+	else
+	{
+		// ny == 2: nyP = 0 (x), nyPP = 1 (y): clip i along x to owned slab [x0, x1)
+		f.line = m_Op_mur->m_LineNr;
+		f.shift = (unsigned)m_Op_mur->m_LineNr_Shift;
+		i0 = m_Eng_GPU->GetSlabX0();
+		i1 = m_Eng_GPU->GetSlabX1() < n0 ? m_Eng_GPU->GetSlabX1() : n0;
+		if (i0 >= i1)
+			return true;
+		f.start[0] = m_Eng_GPU->GlobalToLocalX(i0);
+		f.start[1] = 0;
+	}
+	const unsigned int fn0 = i1 - i0, fn1 = j1 - j0;
+	std::vector<float> cP((size_t)fn0 * fn1), cPP((size_t)fn0 * fn1);
+	for (unsigned int i = 0; i < fn0; ++i)
+		for (unsigned int j = 0; j < fn1; ++j)
+		{
+			cP[(size_t)i * fn1 + j] = m_Op_mur->m_Mur_Coeff_nyP(i0 + i, j0 + j);
+			cPP[(size_t)i * fn1 + j] = m_Op_mur->m_Mur_Coeff_nyPP(i0 + i, j0 + j);
+		}
+	f.num[0] = fn0;
+	f.num[1] = fn1;
 	f.coeff_nyP = cP.data();
 	f.coeff_nyPP = cPP.data();
 	m_mur = gpu_mur_create(m_Eng_GPU->GetGrid(), f, m_Eng_GPU->GetStream());
@@ -160,7 +195,7 @@ bool Engine_GPU_Ext_Mur::Upload(std::string& err)
 	{
 		const char* xyz = "xyz";
 		std::cout << "GPU engine: Mur ABC: " << xyz[f.ny] << (f.line > 0 ? "max" : "min") << " face (line " << f.line
-				  << "), " << n0 << " x " << n1 << " values";
+				  << "), " << fn0 << " x " << fn1 << " values";
 		if (m_start_TS > 0)
 			std::cout << ", switched on at timestep " << m_start_TS;
 		std::cout << std::endl;
@@ -175,7 +210,7 @@ bool Engine_GPU_Ext_Mur::IsActive() const
 
 void Engine_GPU_Ext_Mur::DoPreVoltageUpdates()
 {
-	if (!IsActive() || m_Eng_GPU->Failed())
+	if (!m_mur || !IsActive() || m_Eng_GPU->Failed())
 		return;
 	if (!gpu_mur_pre(m_mur, m_Eng_GPU->GetDeviceVolt(), m_Eng_GPU->GetStream()))
 		m_Eng_GPU->Fail(std::string("Mur ABC (pre voltage update): ") + gpu_status_message());
@@ -183,7 +218,7 @@ void Engine_GPU_Ext_Mur::DoPreVoltageUpdates()
 
 void Engine_GPU_Ext_Mur::DoPostVoltageUpdates()
 {
-	if (!IsActive() || m_Eng_GPU->Failed())
+	if (!m_mur || !IsActive() || m_Eng_GPU->Failed())
 		return;
 	if (!gpu_mur_post(m_mur, m_Eng_GPU->GetDeviceVolt(), m_Eng_GPU->GetStream()))
 		m_Eng_GPU->Fail(std::string("Mur ABC (post voltage update): ") + gpu_status_message());
@@ -191,7 +226,7 @@ void Engine_GPU_Ext_Mur::DoPostVoltageUpdates()
 
 void Engine_GPU_Ext_Mur::Apply2Voltages()
 {
-	if (!IsActive() || m_Eng_GPU->Failed())
+	if (!m_mur || !IsActive() || m_Eng_GPU->Failed())
 		return;
 	if (!gpu_mur_apply(m_mur, m_Eng_GPU->GetDeviceVolt(), m_Eng_GPU->GetStream()))
 		m_Eng_GPU->Fail(std::string("Mur ABC (voltage apply): ") + gpu_status_message());

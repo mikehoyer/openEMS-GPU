@@ -38,6 +38,7 @@ typedef hipDeviceProp_t gpuDeviceProp_t;
 
 #define gpuSuccess                 hipSuccess
 #define gpuErrorInvalidValue       hipErrorInvalidValue
+#define gpuErrorPeerAccessAlreadyEnabled hipErrorPeerAccessAlreadyEnabled
 #define gpuMalloc                  hipMalloc
 #define gpuFree                    hipFree
 #define gpuMallocHost(p, n)        hipHostMalloc((p), (n), hipHostMallocDefault)
@@ -45,6 +46,9 @@ typedef hipDeviceProp_t gpuDeviceProp_t;
 #define gpuMemcpy                  hipMemcpy
 #define gpuMemcpyAsync             hipMemcpyAsync
 #define gpuMemcpy2DAsync           hipMemcpy2DAsync
+#define gpuMemcpyPeerAsync         hipMemcpyPeerAsync
+#define gpuDeviceCanAccessPeer     hipDeviceCanAccessPeer
+#define gpuDeviceEnablePeerAccess  hipDeviceEnablePeerAccess
 #define gpuMemcpyHostToDevice      hipMemcpyHostToDevice
 #define gpuMemcpyDeviceToHost      hipMemcpyDeviceToHost
 #define gpuMemcpyDeviceToDevice    hipMemcpyDeviceToDevice
@@ -99,6 +103,7 @@ typedef cudaDeviceProp gpuDeviceProp_t;
 
 #define gpuSuccess                 cudaSuccess
 #define gpuErrorInvalidValue       cudaErrorInvalidValue
+#define gpuErrorPeerAccessAlreadyEnabled cudaErrorPeerAccessAlreadyEnabled
 #define gpuMalloc                  cudaMalloc
 #define gpuFree                    cudaFree
 #define gpuMallocHost(p, n)        cudaMallocHost((p), (n))
@@ -106,6 +111,9 @@ typedef cudaDeviceProp gpuDeviceProp_t;
 #define gpuMemcpy                  cudaMemcpy
 #define gpuMemcpyAsync             cudaMemcpyAsync
 #define gpuMemcpy2DAsync           cudaMemcpy2DAsync
+#define gpuMemcpyPeerAsync         cudaMemcpyPeerAsync
+#define gpuDeviceCanAccessPeer     cudaDeviceCanAccessPeer
+#define gpuDeviceEnablePeerAccess  cudaDeviceEnablePeerAccess
 #define gpuMemcpyHostToDevice      cudaMemcpyHostToDevice
 #define gpuMemcpyDeviceToHost      cudaMemcpyDeviceToHost
 #define gpuMemcpyDeviceToDevice    cudaMemcpyDeviceToDevice
