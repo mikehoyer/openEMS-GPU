@@ -326,6 +326,324 @@ static void run(unsigned steps, uint64_t seed, bool ftz)
 	gpu_stream_destroy(s);
 }
 
+static void run_abc(unsigned steps, uint64_t seed, bool ftz)
+{
+	gpu_core_grid g;
+	g.nx = 17;
+	g.ny = 13;
+	g.nz = 37;
+	g.nzp = gpu_core_padded_nz(g.nz, 32);
+	const unsigned lines[3] = {g.nx, g.ny, g.nz};
+	Rng r(seed + 101);
+
+	// Six interior local ABC sheets (+/-x, +/-y, +/-z), alternating MUR_1ST
+	// and MUR_1ST_SA, offset inside the grid so start[nyP]/start[nyPP] > 0.
+	struct RefABC
+	{
+		gpu_core_grid g;
+		unsigned ny, nyP, nyPP;
+		unsigned start[3], n0, n1;
+		unsigned v_line, v_shift, i_line, i_shift;
+		bool super_abs, float_div;
+		std::vector<float> k1P, k1PP, k2P, k2PP;
+		std::vector<float> sVP, sVPP, sIP, sIPP;
+		void volt_pre(const float* v)
+		{
+			unsigned p[3] = {0, 0, 0}, q[3] = {0, 0, 0};
+			p[ny] = v_line;
+			q[ny] = v_shift;
+			for (unsigned i = 0; i < n0; ++i)
+			{
+				p[nyP] = q[nyP] = start[nyP] + i;
+				for (unsigned j = 0; j < n1; ++j)
+				{
+					p[nyPP] = q[nyPP] = start[nyPP] + j;
+					const size_t t = (size_t)i * n1 + j;
+					sVP[t] = v[gpu_core_index(g, nyP, q[0], q[1], q[2])]
+							 - k1P[t] * v[gpu_core_index(g, nyP, p[0], p[1], p[2])];
+					sVPP[t] = v[gpu_core_index(g, nyPP, q[0], q[1], q[2])]
+							  - k1PP[t] * v[gpu_core_index(g, nyPP, p[0], p[1], p[2])];
+				}
+			}
+		}
+		void volt_post(const float* v)
+		{
+			unsigned q[3] = {0, 0, 0};
+			q[ny] = v_shift;
+			for (unsigned i = 0; i < n0; ++i)
+			{
+				q[nyP] = start[nyP] + i;
+				for (unsigned j = 0; j < n1; ++j)
+				{
+					q[nyPP] = start[nyPP] + j;
+					const size_t t = (size_t)i * n1 + j;
+					sVP[t] += k1P[t] * v[gpu_core_index(g, nyP, q[0], q[1], q[2])];
+					sVPP[t] += k1PP[t] * v[gpu_core_index(g, nyPP, q[0], q[1], q[2])];
+				}
+			}
+		}
+		void volt_apply(float* v) const
+		{
+			unsigned p[3] = {0, 0, 0};
+			p[ny] = v_line;
+			for (unsigned i = 0; i < n0; ++i)
+			{
+				p[nyP] = start[nyP] + i;
+				for (unsigned j = 0; j < n1; ++j)
+				{
+					p[nyPP] = start[nyPP] + j;
+					const size_t t = (size_t)i * n1 + j;
+					v[gpu_core_index(g, nyP, p[0], p[1], p[2])] = sVP[t];
+					v[gpu_core_index(g, nyPP, p[0], p[1], p[2])] = sVPP[t];
+				}
+			}
+		}
+		void curr_pre(const float* c)
+		{
+			if (!super_abs || n0 <= 1 || n1 <= 1)
+				return;
+			unsigned p[3] = {0, 0, 0}, q[3] = {0, 0, 0};
+			p[ny] = i_line;
+			q[ny] = i_shift;
+			for (unsigned i = 0; i < n0 - 1; ++i)
+			{
+				p[nyP] = q[nyP] = start[nyP] + i;
+				for (unsigned j = 0; j < n1 - 1; ++j)
+				{
+					p[nyPP] = q[nyPP] = start[nyPP] + j;
+					const size_t t = (size_t)i * n1 + j;
+					sIP[t] = c[gpu_core_index(g, nyP, q[0], q[1], q[2])]
+							 - k1P[t] * c[gpu_core_index(g, nyP, p[0], p[1], p[2])];
+					sIPP[t] = c[gpu_core_index(g, nyPP, q[0], q[1], q[2])]
+							  - k1PP[t] * c[gpu_core_index(g, nyPP, p[0], p[1], p[2])];
+				}
+			}
+		}
+		void curr_post(const float* c)
+		{
+			if (!super_abs || n0 <= 1 || n1 <= 1)
+				return;
+			unsigned q[3] = {0, 0, 0};
+			q[ny] = i_shift;
+			for (unsigned i = 0; i < n0 - 1; ++i)
+			{
+				q[nyP] = start[nyP] + i;
+				for (unsigned j = 0; j < n1 - 1; ++j)
+				{
+					q[nyPP] = start[nyPP] + j;
+					const size_t t = (size_t)i * n1 + j;
+					sIP[t] += k1P[t] * c[gpu_core_index(g, nyP, q[0], q[1], q[2])];
+					sIPP[t] += k1PP[t] * c[gpu_core_index(g, nyPP, q[0], q[1], q[2])];
+				}
+			}
+		}
+		void curr_apply(float* c) const
+		{
+			if (!super_abs || n0 <= 1 || n1 <= 1)
+				return;
+			unsigned p[3] = {0, 0, 0};
+			p[ny] = i_line;
+			for (unsigned i = 0; i < n0 - 1; ++i)
+			{
+				p[nyP] = start[nyP] + i;
+				for (unsigned j = 0; j < n1 - 1; ++j)
+				{
+					p[nyPP] = start[nyPP] + j;
+					const size_t t = (size_t)i * n1 + j;
+					const size_t idxP = gpu_core_index(g, nyP, p[0], p[1], p[2]);
+					const size_t idxPP = gpu_core_index(g, nyPP, p[0], p[1], p[2]);
+					if (float_div)
+					{
+						c[idxP] = (sIP[t] * k2P[t] + c[idxP]) / (k2P[t] + 1.0f);
+						c[idxPP] = (sIPP[t] * k2PP[t] + c[idxPP]) / (k2PP[t] + 1.0f);
+					}
+					else
+					{
+						c[idxP] = (float)((sIP[t] * k2P[t] + c[idxP]) / (k2P[t] + 1.0));
+						c[idxPP] = (float)((sIPP[t] * k2PP[t] + c[idxPP]) / (k2PP[t] + 1.0));
+					}
+				}
+			}
+		}
+	};
+
+	std::vector<gpu_abc_sheet> sheets(6);
+	std::vector<RefABC> ref(6), fdiv(6);
+	for (unsigned f = 0; f < 6; ++f)
+	{
+		RefABC& a = ref[f];
+		a.g = g;
+		a.ny = f / 2;
+		a.nyP = (a.ny + 1) % 3;
+		a.nyPP = (a.ny + 2) % 3;
+		const bool pos = (f % 2) == 0;
+		a.super_abs = (f % 2) == 1 || f == 0;	// 4 SA sheets + 2 MUR_1ST sheets
+		a.float_div = false;
+		a.start[a.ny] = pos ? 2 : lines[a.ny] - 3;
+		a.start[a.nyP] = 2;
+		a.start[a.nyPP] = 2;
+		a.n0 = lines[a.nyP] - 4;
+		a.n1 = lines[a.nyPP] - 4;
+		a.v_line = a.start[a.ny];
+		a.v_shift = pos ? (a.v_line + 1) : (a.v_line - 1);
+		a.i_line = pos ? a.v_line : (a.v_line - 1);
+		a.i_shift = pos ? (a.v_line + 1) : (a.v_line - 2);
+		const size_t n = (size_t)a.n0 * a.n1;
+		a.k1P.resize(n);
+		a.k1PP.resize(n);
+		a.k2P.resize(n);
+		a.k2PP.resize(n);
+		a.sVP.assign(n, 0.0f);
+		a.sVPP.assign(n, 0.0f);
+		a.sIP.assign(n, 0.0f);
+		a.sIPP.assign(n, 0.0f);
+		for (size_t x = 0; x < n; ++x)
+		{
+			a.k1P[x] = (float)(-0.8 + 1.4 * r.uniform());
+			a.k1PP[x] = (float)(-0.8 + 1.4 * r.uniform());
+			a.k2P[x] = (float)(0.2 + 1.5 * r.uniform());
+			a.k2PP[x] = (float)(0.2 + 1.5 * r.uniform());
+		}
+		fdiv[f] = a;
+		fdiv[f].float_div = true;
+
+		gpu_abc_sheet& s = sheets[f];
+		s.ny = a.ny;
+		for (int d = 0; d < 3; ++d)
+			s.start[d] = a.start[d];
+		s.num[0] = a.n0;
+		s.num[1] = a.n1;
+		s.normal_positive = pos;
+		s.super_abs = a.super_abs;
+		s.k1_nyP = a.k1P.data();
+		s.k1_nyPP = a.k1PP.data();
+		s.k2_nyP = a.super_abs ? a.k2P.data() : NULL;
+		s.k2_nyPP = a.super_abs ? a.k2PP.data() : NULL;
+	}
+
+	std::vector<float> volt(gpu_core_array_size(g), std::numeric_limits<float>::quiet_NaN());
+	std::vector<float> curr(gpu_core_array_size(g), std::numeric_limits<float>::quiet_NaN());
+	const size_t bytes = volt.size() * sizeof(float);
+	for (unsigned n = 0; n < 3; ++n)
+		for (unsigned i = 0; i < g.nx; ++i)
+			for (unsigned j = 0; j < g.ny; ++j)
+				for (unsigned k = 0; k < g.nz; ++k)
+				{
+					volt[gpu_core_index(g, n, i, j, k)] = rand_value(r, 1.0);
+					curr[gpu_core_index(g, n, i, j, k)] = rand_value(r, 1.0);
+				}
+
+	gpu_stream_t s = 0;
+	float *d_volt = NULL, *d_curr = NULL;
+	bool ok = gpu_stream_create(&s) && gpu_malloc((void**)&d_volt, bytes) && gpu_malloc((void**)&d_curr, bytes);
+	std::vector<gpu_abc*> dev(6, (gpu_abc*)NULL);
+	for (unsigned f = 0; ok && f < 6; ++f)
+	{
+		dev[f] = gpu_abc_create(g, sheets[f], s);
+		ok = dev[f] != NULL
+			 && gpu_abc_device_bytes(dev[f]) == gpu_abc_bytes_needed(sheets[f].num[0], sheets[f].num[1], sheets[f].super_abs);
+	}
+	CHECK(ok, "ABC allocation/upload");
+	if (!ok)
+		return;
+
+	std::vector<float> ref_v = volt, ref_c = curr, fdiv_c = curr, dev_v(volt.size()), dev_c(curr.size());
+	unsigned first_bad = 0, fdiv_at = 0;
+	const unsigned nsteps = steps < 100 ? steps : 100;
+	for (unsigned ts = 0; ts < nsteps; ++ts)
+	{
+		volt = ref_v;
+		curr = ref_c;
+		stir_field(volt, g, r);
+		stir_field(curr, g, r);
+		std::vector<float> core_v = volt, core_c = curr;
+		stir_field(core_v, g, r);
+		stir_field(core_c, g, r);
+
+		ok = gpu_memcpy_h2d(d_volt, volt.data(), bytes, s) && gpu_memcpy_h2d(d_curr, curr.data(), bytes, s);
+		for (int f = 5; ok && f >= 0; --f)
+			ok = gpu_abc_volt_pre(dev[f], d_volt, s);
+		ok = ok && gpu_memcpy_h2d(d_volt, core_v.data(), bytes, s);
+		for (int f = 0; ok && f < 6; ++f)
+			ok = gpu_abc_volt_post(dev[f], d_volt, s);
+		for (int f = 0; ok && f < 6; ++f)
+			ok = gpu_abc_volt_apply(dev[f], d_volt, s);
+		for (int f = 5; ok && f >= 0; --f)
+			ok = gpu_abc_curr_pre(dev[f], d_curr, s);
+		ok = ok && gpu_memcpy_h2d(d_curr, core_c.data(), bytes, s);
+		for (int f = 0; ok && f < 6; ++f)
+			ok = gpu_abc_curr_post(dev[f], d_curr, s);
+		for (int f = 0; ok && f < 6; ++f)
+			ok = gpu_abc_curr_apply(dev[f], d_curr, s);
+		ok = ok && gpu_memcpy_d2h(dev_v.data(), d_volt, bytes, s) && gpu_memcpy_d2h(dev_c.data(), d_curr, bytes, s)
+			 && gpu_stream_sync(s);
+		CHECK(ok, "ABC timestep %u: kernel or read-back", ts);
+		if (!ok)
+			break;
+
+		unsigned saved = ref_get_mxcsr();
+		ref_set_denormal_mode(ftz);
+		for (int f = 5; f >= 0; --f)
+			ref[f].volt_pre(volt.data());
+		ref_v = core_v;
+		for (int f = 0; f < 6; ++f)
+			ref[f].volt_post(ref_v.data());
+		for (int f = 0; f < 6; ++f)
+			ref[f].volt_apply(ref_v.data());
+		for (int f = 5; f >= 0; --f)
+		{
+			ref[f].curr_pre(curr.data());
+			fdiv[f].curr_pre(curr.data());
+		}
+		ref_c = core_c;
+		fdiv_c = core_c;
+		for (int f = 0; f < 6; ++f)
+		{
+			ref[f].curr_post(ref_c.data());
+			fdiv[f].curr_post(fdiv_c.data());
+		}
+		for (int f = 0; f < 6; ++f)
+		{
+			ref[f].curr_apply(ref_c.data());
+			fdiv[f].curr_apply(fdiv_c.data());
+		}
+#ifdef REF_HAVE_MXCSR
+		_mm_setcsr(saved);
+#else
+		(void)saved;
+#endif
+		size_t f0 = 0;
+		size_t dv = count_diff(ref_v.data(), dev_v.data(), volt.size(), &f0);
+		size_t dc = count_diff(ref_c.data(), dev_c.data(), curr.size(), &f0);
+		if ((dv || dc) && !first_bad)
+		{
+			first_bad = ts + 1;
+			printf("  ABC timestep %u: dv=%zu dc=%zu\n", ts, dv, dc);
+		}
+		if (!fdiv_at && memcmp(fdiv_c.data(), dev_c.data(), bytes))
+			fdiv_at = ts + 1;
+		for (int f = 0; f < 6; ++f)
+		{
+			fdiv[f].sIP = ref[f].sIP;
+			fdiv[f].sIPP = ref[f].sIPP;
+		}
+	}
+	if (ok)
+	{
+		if (!first_bad)
+			printf("  Local ABC (6 sheets, MUR_1ST + MUR_1ST_SA): bitwise IDENTICAL at all %u timesteps\n", nsteps);
+		CHECK(!first_bad, "Local ABC differs from reference at timestep %u", first_bad - 1);
+		printf("  sensitivity: SA current division in float instead of double: differs from timestep %d\n",
+			   (int)fdiv_at - 1);
+		CHECK(fdiv_at > 0, "SA inputs did not exercise double division");
+	}
+	for (unsigned f = 0; f < 6; ++f)
+		gpu_abc_destroy(dev[f]);
+	gpu_free(d_volt);
+	gpu_free(d_curr);
+	gpu_stream_destroy(s);
+}
+
 int main(int argc, char* argv[])
 {
 	std::string want = "auto";
@@ -357,6 +675,7 @@ int main(int argc, char* argv[])
 		return 1;
 
 	run(steps, seed, ftz);
+	run_abc(steps, seed, ftz);
 
 	// Bad faces are rejected, and so are NULL objects.
 	gpu_core_grid g;

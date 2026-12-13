@@ -20,6 +20,7 @@
 #include "engine_gpu_ext_upml.h"
 #include "engine_gpu_ext_lumpedrlc.h"
 #include "engine_gpu_ext_mur.h"
+#include "engine_gpu_ext_absorbing_bc.h"
 #include "engine_gpu_ext_dispersive.h"
 #include "engine_gpu_ext_debye.h"
 #include "gpu_device_select.h"
@@ -115,12 +116,20 @@ Engine_GPU::ExtSupport Engine_GPU::ClassifyExtension(const Operator_Extension* e
 		tag = "Debye";
 		return EXT_SUPPORTED;
 	}
+	if (const Operator_Ext_Absorbing_BC* abc = dynamic_cast<const Operator_Ext_Absorbing_BC*>(ext))
+	{
+		if (Engine_GPU_Ext_AbsorbingBC::IsSupportedType(abc))
+		{
+			tag = "AbsorbingBC";
+			return EXT_SUPPORTED;
+		}
+		tag = "AbsorbingBC (unsupported type)";
+		return EXT_UNSUPPORTED;
+	}
 	if (dynamic_cast<const Operator_Ext_TFSF*>(ext))
 		tag = "TFSF";
 	else if (dynamic_cast<const Operator_Ext_SteadyState*>(ext))
 		tag = "steady state";
-	else if (dynamic_cast<const Operator_Ext_Absorbing_BC*>(ext))
-		tag = "AbsorbingBC";
 	else if (dynamic_cast<const Operator_Ext_Cylinder*>(ext))
 		tag = "cylindrical coordinates";
 	else
@@ -372,6 +381,8 @@ void Engine_GPU::InitExtensions()
 				eng_ext = new Engine_GPU_Ext_Dispersive(lor);	// also the conducting sheet
 			else if (Operator_Ext_DebyeMaterial* deb = dynamic_cast<Operator_Ext_DebyeMaterial*>(op_ext))
 				eng_ext = new Engine_GPU_Ext_Debye(deb);
+			else if (Operator_Ext_Absorbing_BC* abc = dynamic_cast<Operator_Ext_Absorbing_BC*>(op_ext))
+				eng_ext = new Engine_GPU_Ext_AbsorbingBC(abc);
 		}
 		if (eng_ext && m_fault_priority && !dynamic_cast<Engine_GPU_Ext_UPML*>(eng_ext))
 			eng_ext->SetPriority(m_fault_priority_value);

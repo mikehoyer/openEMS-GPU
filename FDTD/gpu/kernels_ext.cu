@@ -190,6 +190,57 @@ k_mur_apply(mur_geom m, const float* __restrict__ sP, const float* __restrict__ 
 	volt[m.cPP + p] = sPP[t];
 }
 
+// Local Absorbing BC sheet (Engine_Ext_Absorbing_BC): same Mur stencil on a
+// sub-plane [start] with row_stride = num[1] (so the (num0-1)x(num1-1) dual
+// magnetic sheet indexes K1/K2/SI identically to the CPU's ArrayIJ(i,j)).
+__global__ void __launch_bounds__(MUR_BX * MUR_BY)
+k_abc_pre(mur_geom m, unsigned row_stride, const float* __restrict__ k1P, const float* __restrict__ k1PP,
+		  float* __restrict__ sP, float* __restrict__ sPP, const float* __restrict__ field)
+{
+	const unsigned b = blockIdx.x * MUR_BX + threadIdx.x;
+	const unsigned a = blockIdx.y * MUR_BY + threadIdx.y;
+	if (b >= m.n1 || a >= m.n0)
+		return;
+	const unsigned t = a * row_stride + b;
+	const size_t p = m.line0 + a * m.sP + b * m.sPP;
+	const size_t q = (size_t)((long long)p + m.dshift);
+	sP[t] = field[m.cP + q] - k1P[t] * field[m.cP + p];
+	sPP[t] = field[m.cPP + q] - k1PP[t] * field[m.cPP + p];
+}
+
+__global__ void __launch_bounds__(MUR_BX * MUR_BY)
+k_abc_post(mur_geom m, unsigned row_stride, const float* __restrict__ k1P, const float* __restrict__ k1PP,
+		   float* __restrict__ sP, float* __restrict__ sPP, const float* __restrict__ field)
+{
+	const unsigned b = blockIdx.x * MUR_BX + threadIdx.x;
+	const unsigned a = blockIdx.y * MUR_BY + threadIdx.y;
+	if (b >= m.n1 || a >= m.n0)
+		return;
+	const unsigned t = a * row_stride + b;
+	const size_t q = (size_t)((long long)(m.line0 + a * m.sP + b * m.sPP) + m.dshift);
+	sP[t] += k1P[t] * field[m.cP + q];
+	sPP[t] += k1PP[t] * field[m.cPP + q];
+}
+
+// Super-absorption current apply (engine_ext_absorbing_bc.cpp:354-355):
+//   SetCurr(c, pos, (m_I(i,j)*m_K2(i,j) + GetCurr(c, pos)) / (m_K2(i,j) + 1.0));
+// 1.0 is double, so the division is performed in IEEE double then cast to float.
+__global__ void __launch_bounds__(MUR_BX * MUR_BY)
+k_abc_sa_apply(mur_geom m, unsigned row_stride, const float* __restrict__ k2P, const float* __restrict__ k2PP,
+			   const float* __restrict__ sP, const float* __restrict__ sPP, float* __restrict__ curr)
+{
+	const unsigned b = blockIdx.x * MUR_BX + threadIdx.x;
+	const unsigned a = blockIdx.y * MUR_BY + threadIdx.y;
+	if (b >= m.n1 || a >= m.n0)
+		return;
+	const unsigned t = a * row_stride + b;
+	const size_t p = m.line0 + a * m.sP + b * m.sPP;
+	const float nP = sP[t] * k2P[t] + curr[m.cP + p];
+	const float nPP = sPP[t] * k2PP[t] + curr[m.cPP + p];
+	curr[m.cP + p] = (float)((double)nP / ((double)k2P[t] + 1.0));
+	curr[m.cPP + p] = (float)((double)nPP / ((double)k2PP[t] + 1.0));
+}
+
 const unsigned DISP_BLOCK = 128;
 
 // Engine_Ext_LorentzMaterial::DoPreVoltageUpdatesImpl, one thread per field
@@ -776,6 +827,239 @@ bool gpu_mur_download_state(const gpu_mur* m, float* s_nyP, float* s_nyPP, gpu_s
 	const size_t n = m->geom.count;
 	return gpu_memcpy_d2h(s_nyP, m->d_buf + 2 * n, n * sizeof(float), stream)
 		   && gpu_memcpy_d2h(s_nyPP, m->d_buf + 3 * n, n * sizeof(float), stream) && gpu_stream_sync(stream);
+}
+
+struct gpu_abc
+{
+	mur_geom gv;			// voltage sheet (n0 x n1)
+	mur_geom gi;			// current sheet ((n0-1) x (n1-1)) when has_curr
+	unsigned row_stride;	// n1 (stride in ArrayIJ)
+	bool super_abs;
+	bool has_curr;			// super_abs && n0 > 1 && n1 > 1
+	size_t bytes;
+	// [k1P, k1PP, sVP, sVPP] (4*n), plus [k2P, k2PP, sIP, sIPP] (4*n) if has_curr
+	float* d_buf;
+};
+
+size_t gpu_abc_bytes_needed(unsigned num0, unsigned num1, bool super_abs)
+{
+	const size_t n = (size_t)num0 * num1;
+	const bool has_curr = super_abs && num0 > 1 && num1 > 1;
+	return (has_curr ? 8 : 4) * n * sizeof(float);
+}
+
+void gpu_abc_destroy(gpu_abc* abc)
+{
+	if (!abc)
+		return;
+	gpu_free(abc->d_buf);
+	delete abc;
+}
+
+gpu_abc* gpu_abc_create(const gpu_core_grid& g, const gpu_abc_sheet& sheet, gpu_stream_t stream)
+{
+	if (sheet.ny >= 3 || sheet.num[0] == 0 || sheet.num[1] == 0 || !sheet.k1_nyP || !sheet.k1_nyPP)
+	{
+		GPU_CHECK(gpuErrorInvalidValue);
+		return NULL;
+	}
+	if (sheet.super_abs && (!sheet.k2_nyP || !sheet.k2_nyPP))
+	{
+		GPU_CHECK(gpuErrorInvalidValue);
+		return NULL;
+	}
+	const unsigned ny = sheet.ny;
+	const unsigned nyP = (ny + 1) % 3;
+	const unsigned nyPP = (ny + 2) % 3;
+	const unsigned lines[3] = {g.nx, g.ny, g.nz};
+	if (sheet.start[ny] >= lines[ny] || sheet.start[nyP] > lines[nyP] || sheet.num[0] > lines[nyP] - sheet.start[nyP]
+		|| sheet.start[nyPP] > lines[nyPP] || sheet.num[1] > lines[nyPP] - sheet.start[nyPP])
+	{
+		GPU_CHECK(gpuErrorInvalidValue);
+		return NULL;
+	}
+	const unsigned v_line = sheet.start[ny];
+	if (sheet.normal_positive ? (v_line + 1 >= lines[ny]) : (v_line < 1))
+	{
+		GPU_CHECK(gpuErrorInvalidValue);
+		return NULL;
+	}
+	const unsigned v_shift = sheet.normal_positive ? (v_line + 1) : (v_line - 1);
+	const bool has_curr = sheet.super_abs && sheet.num[0] > 1 && sheet.num[1] > 1;
+	unsigned i_line = 0, i_shift = 0;
+	if (has_curr)
+	{
+		if (sheet.normal_positive)
+		{
+			if (v_line + 1 >= lines[ny])
+			{
+				GPU_CHECK(gpuErrorInvalidValue);
+				return NULL;
+			}
+			i_line = v_line;
+			i_shift = v_line + 1;
+		}
+		else
+		{
+			if (v_line < 2)
+			{
+				GPU_CHECK(gpuErrorInvalidValue);
+				return NULL;
+			}
+			i_line = v_line - 1;
+			i_shift = v_line - 2;
+		}
+	}
+	const size_t n = (size_t)sheet.num[0] * sheet.num[1];
+	if (n > std::numeric_limits<unsigned>::max())
+	{
+		GPU_CHECK(gpuErrorInvalidValue);
+		return NULL;
+	}
+	gpu_abc* abc = new (std::nothrow) gpu_abc();
+	if (!abc)
+	{
+		GPU_CHECK(gpuErrorInvalidValue);
+		return NULL;
+	}
+	const size_t stride[3] = {(size_t)g.ny * g.nzp, (size_t)g.nzp, 1};
+	const size_t comp = (size_t)g.nx * g.ny * g.nzp;
+	const size_t base_t = (size_t)sheet.start[nyP] * stride[nyP] + (size_t)sheet.start[nyPP] * stride[nyPP];
+	abc->row_stride = sheet.num[1];
+	abc->super_abs = sheet.super_abs;
+	abc->has_curr = has_curr;
+	abc->gv.n0 = sheet.num[0];
+	abc->gv.n1 = sheet.num[1];
+	abc->gv.count = (unsigned)n;
+	abc->gv.comp = comp;
+	abc->gv.line0 = base_t + (size_t)v_line * stride[ny];
+	abc->gv.dshift = ((long long)v_shift - (long long)v_line) * (long long)stride[ny];
+	abc->gv.sP = stride[nyP];
+	abc->gv.sPP = stride[nyPP];
+	abc->gv.cP = (size_t)nyP * comp;
+	abc->gv.cPP = (size_t)nyPP * comp;
+	if (has_curr)
+	{
+		abc->gi = abc->gv;
+		abc->gi.n0 = sheet.num[0] - 1;
+		abc->gi.n1 = sheet.num[1] - 1;
+		abc->gi.count = (sheet.num[0] - 1) * (sheet.num[1] - 1);
+		abc->gi.line0 = base_t + (size_t)i_line * stride[ny];
+		abc->gi.dshift = ((long long)i_shift - (long long)i_line) * (long long)stride[ny];
+	}
+	abc->bytes = gpu_abc_bytes_needed(sheet.num[0], sheet.num[1], sheet.super_abs);
+	bool ok = gpu_malloc((void**)&abc->d_buf, abc->bytes)
+			  && gpu_memcpy_h2d(abc->d_buf, sheet.k1_nyP, n * sizeof(float), stream)
+			  && gpu_memcpy_h2d(abc->d_buf + n, sheet.k1_nyPP, n * sizeof(float), stream)
+			  && gpu_memset(abc->d_buf + 2 * n, 0, 2 * n * sizeof(float), stream);
+	if (ok && has_curr)
+		ok = gpu_memcpy_h2d(abc->d_buf + 4 * n, sheet.k2_nyP, n * sizeof(float), stream)
+			 && gpu_memcpy_h2d(abc->d_buf + 5 * n, sheet.k2_nyPP, n * sizeof(float), stream)
+			 && gpu_memset(abc->d_buf + 6 * n, 0, 2 * n * sizeof(float), stream);
+	ok = ok && gpu_stream_sync(stream);
+	if (!ok)
+	{
+		gpu_abc_destroy(abc);
+		return NULL;
+	}
+	return abc;
+}
+
+size_t gpu_abc_device_bytes(const gpu_abc* abc)
+{
+	return abc ? abc->bytes : 0;
+}
+
+bool gpu_abc_volt_pre(const gpu_abc* abc, const float* volt, gpu_stream_t stream)
+{
+	if (!abc || !volt)
+		return GPU_CHECK(gpuErrorInvalidValue);
+	const size_t n = abc->gv.count;
+	const dim3 block(MUR_BX, MUR_BY, 1);
+	const dim3 grid((abc->gv.n1 + MUR_BX - 1) / MUR_BX, (abc->gv.n0 + MUR_BY - 1) / MUR_BY, 1);
+	k_abc_pre<<<grid, block, 0, to_stream(stream)>>>(abc->gv, abc->row_stride, abc->d_buf, abc->d_buf + n,
+													 abc->d_buf + 2 * n, abc->d_buf + 3 * n, volt);
+	return GPU_CHECK_LAUNCH();
+}
+
+bool gpu_abc_volt_post(const gpu_abc* abc, const float* volt, gpu_stream_t stream)
+{
+	if (!abc || !volt)
+		return GPU_CHECK(gpuErrorInvalidValue);
+	const size_t n = abc->gv.count;
+	const dim3 block(MUR_BX, MUR_BY, 1);
+	const dim3 grid((abc->gv.n1 + MUR_BX - 1) / MUR_BX, (abc->gv.n0 + MUR_BY - 1) / MUR_BY, 1);
+	k_abc_post<<<grid, block, 0, to_stream(stream)>>>(abc->gv, abc->row_stride, abc->d_buf, abc->d_buf + n,
+													  abc->d_buf + 2 * n, abc->d_buf + 3 * n, volt);
+	return GPU_CHECK_LAUNCH();
+}
+
+bool gpu_abc_volt_apply(const gpu_abc* abc, float* volt, gpu_stream_t stream)
+{
+	if (!abc || !volt)
+		return GPU_CHECK(gpuErrorInvalidValue);
+	const size_t n = abc->gv.count;
+	const dim3 block(MUR_BX, MUR_BY, 1);
+	const dim3 grid((abc->gv.n1 + MUR_BX - 1) / MUR_BX, (abc->gv.n0 + MUR_BY - 1) / MUR_BY, 1);
+	k_mur_apply<<<grid, block, 0, to_stream(stream)>>>(abc->gv, abc->d_buf + 2 * n, abc->d_buf + 3 * n, volt);
+	return GPU_CHECK_LAUNCH();
+}
+
+bool gpu_abc_curr_pre(const gpu_abc* abc, const float* curr, gpu_stream_t stream)
+{
+	if (!abc || !curr)
+		return GPU_CHECK(gpuErrorInvalidValue);
+	if (!abc->has_curr)
+		return true;
+	const size_t n = abc->gv.count;
+	const dim3 block(MUR_BX, MUR_BY, 1);
+	const dim3 grid((abc->gi.n1 + MUR_BX - 1) / MUR_BX, (abc->gi.n0 + MUR_BY - 1) / MUR_BY, 1);
+	k_abc_pre<<<grid, block, 0, to_stream(stream)>>>(abc->gi, abc->row_stride, abc->d_buf, abc->d_buf + n,
+													 abc->d_buf + 6 * n, abc->d_buf + 7 * n, curr);
+	return GPU_CHECK_LAUNCH();
+}
+
+bool gpu_abc_curr_post(const gpu_abc* abc, const float* curr, gpu_stream_t stream)
+{
+	if (!abc || !curr)
+		return GPU_CHECK(gpuErrorInvalidValue);
+	if (!abc->has_curr)
+		return true;
+	const size_t n = abc->gv.count;
+	const dim3 block(MUR_BX, MUR_BY, 1);
+	const dim3 grid((abc->gi.n1 + MUR_BX - 1) / MUR_BX, (abc->gi.n0 + MUR_BY - 1) / MUR_BY, 1);
+	k_abc_post<<<grid, block, 0, to_stream(stream)>>>(abc->gi, abc->row_stride, abc->d_buf, abc->d_buf + n,
+													  abc->d_buf + 6 * n, abc->d_buf + 7 * n, curr);
+	return GPU_CHECK_LAUNCH();
+}
+
+bool gpu_abc_curr_apply(const gpu_abc* abc, float* curr, gpu_stream_t stream)
+{
+	if (!abc || !curr)
+		return GPU_CHECK(gpuErrorInvalidValue);
+	if (!abc->has_curr)
+		return true;
+	const size_t n = abc->gv.count;
+	const dim3 block(MUR_BX, MUR_BY, 1);
+	const dim3 grid((abc->gi.n1 + MUR_BX - 1) / MUR_BX, (abc->gi.n0 + MUR_BY - 1) / MUR_BY, 1);
+	k_abc_sa_apply<<<grid, block, 0, to_stream(stream)>>>(abc->gi, abc->row_stride, abc->d_buf + 4 * n,
+														  abc->d_buf + 5 * n, abc->d_buf + 6 * n, abc->d_buf + 7 * n,
+														  curr);
+	return GPU_CHECK_LAUNCH();
+}
+
+bool gpu_abc_download_state(const gpu_abc* abc, float* sV_nyP, float* sV_nyPP,
+							float* sI_nyP, float* sI_nyPP, gpu_stream_t stream)
+{
+	if (!abc || !sV_nyP || !sV_nyPP)
+		return GPU_CHECK(gpuErrorInvalidValue);
+	const size_t n = abc->gv.count;
+	bool ok = gpu_memcpy_d2h(sV_nyP, abc->d_buf + 2 * n, n * sizeof(float), stream)
+			  && gpu_memcpy_d2h(sV_nyPP, abc->d_buf + 3 * n, n * sizeof(float), stream);
+	if (ok && abc->has_curr && sI_nyP && sI_nyPP)
+		ok = gpu_memcpy_d2h(sI_nyP, abc->d_buf + 6 * n, n * sizeof(float), stream)
+			 && gpu_memcpy_d2h(sI_nyPP, abc->d_buf + 7 * n, n * sizeof(float), stream);
+	return ok && gpu_stream_sync(stream);
 }
 
 struct gpu_disp

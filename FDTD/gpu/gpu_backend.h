@@ -453,6 +453,50 @@ bool gpu_mur_apply(const gpu_mur* mur, float* volt, gpu_stream_t stream);
 // The state SP and SPP ([num0][num1] floats each). For tests. Synchronous.
 bool gpu_mur_download_state(const gpu_mur* mur, float* s_nyP, float* s_nyPP, gpu_stream_t stream);
 
+// ---- Local Absorbing BC sheet (kernels_ext.cu) ---------------------------
+//
+// Device side of Engine_Ext_Absorbing_BC (engine_ext_absorbing_bc.cpp):
+// first-order Mur on an interior or boundary sheet, optionally with
+// super-absorption (MUR_1ST_SA) on the dual magnetic sheet.
+//   Voltage sheet (num0 x num1 at start[ny], neighbour start[ny] +- 1):
+//     pre:   SV = V(shift_V) - K1 * V(line_V)
+//     post:  SV += K1 * V(shift_V)
+//     apply: V(line_V) = SV
+//   Super-absorption current sheet ((num0-1) x (num1-1), when super_abs):
+//     line_I = start[ny] + (pos ? 0 : -1), shift_I = start[ny] + (pos ? 1 : -2)
+//     pre:   SI = I(shift_I) - K1 * I(line_I)
+//     post:  SI += K1 * I(shift_I)
+//     apply: I(line_I) = (float)((double)(SI * K2 + I(line_I)) / ((double)K2 + 1.0))
+struct gpu_abc_sheet
+{
+	unsigned ny;			// normal axis, 0..2
+	unsigned start[3];		// sheet bounding-box start indices
+	unsigned num[2];		// lines along nyP and nyPP
+	bool normal_positive;	// shift direction (+1 vs -1)
+	bool super_abs;			// true for MUR_1ST_SA, false for MUR_1ST
+	// host arrays [num0][num1], b fastest (Operator_Ext_Absorbing_BC's ArrayIJ)
+	const float* k1_nyP;
+	const float* k1_nyPP;
+	const float* k2_nyP;	// required when super_abs is true
+	const float* k2_nyPP;
+};
+struct gpu_abc;	// opaque: coefficients and state of one local ABC sheet
+
+size_t gpu_abc_bytes_needed(unsigned num0, unsigned num1, bool super_abs);
+gpu_abc* gpu_abc_create(const gpu_core_grid& g, const gpu_abc_sheet& sheet, gpu_stream_t stream);
+void gpu_abc_destroy(gpu_abc* abc);
+size_t gpu_abc_device_bytes(const gpu_abc* abc);
+bool gpu_abc_volt_pre(const gpu_abc* abc, const float* volt, gpu_stream_t stream);
+bool gpu_abc_volt_post(const gpu_abc* abc, const float* volt, gpu_stream_t stream);
+bool gpu_abc_volt_apply(const gpu_abc* abc, float* volt, gpu_stream_t stream);
+bool gpu_abc_curr_pre(const gpu_abc* abc, const float* curr, gpu_stream_t stream);
+bool gpu_abc_curr_post(const gpu_abc* abc, const float* curr, gpu_stream_t stream);
+bool gpu_abc_curr_apply(const gpu_abc* abc, float* curr, gpu_stream_t stream);
+// State read-back ([num0][num1] floats each; sI_* optional/NULL if !super_abs).
+// For tests. Synchronous.
+bool gpu_abc_download_state(const gpu_abc* abc, float* sV_nyP, float* sV_nyPP,
+							float* sI_nyP, float* sI_nyPP, gpu_stream_t stream);
+
 // ---- Lorentz/Drude voltage ADE (kernels_ext.cu) --------------------------
 //
 // The electric side of a Lorentz/Drude material or a conducting sheet, the
