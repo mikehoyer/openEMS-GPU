@@ -633,6 +633,42 @@ bool gpu_ss_record_devts(const gpu_ss* ss, const float* volt, const unsigned int
 // Downloads [count][2*period] floats. Synchronous.
 bool gpu_ss_download(const gpu_ss* ss, float* out, gpu_stream_t stream);
 
+// ---- Cylindrical coordinates extension (kernels_ext.cu) -------------------
+struct gpu_cyl;
+
+size_t gpu_cyl_bytes_needed(const gpu_core_grid& g, bool r0_included);
+gpu_cyl* gpu_cyl_create(const gpu_core_grid& g, bool closed_alpha, bool r0_included, const float* vv_r0,
+						const float* vi_r0, gpu_stream_t stream);
+void gpu_cyl_destroy(gpu_cyl* c);
+size_t gpu_cyl_device_bytes(const gpu_cyl* c);
+bool gpu_cyl_post_volt(const gpu_cyl* c, float* volt, const float* curr, gpu_stream_t stream);
+bool gpu_cyl_post_curr(const gpu_cyl* c, float* curr, gpu_stream_t stream);
+
+// ---- Cylindrical MultiGrid coupling (kernels_ext.cu) ----------------------
+struct gpu_cmg;
+
+size_t gpu_cmg_bytes_needed(unsigned base_ny);
+gpu_cmg* gpu_cmg_create(unsigned base_ny,
+						const unsigned* pos_v_2p_0, const float* w_v_2p_0,
+						const unsigned* pos_v_2pp_0, const float* w_v_2pp_0,
+						const unsigned* pos_v_2p_1, const float* w_v_2p_1,
+						const unsigned* pos_v_2pp_1, const float* w_v_2pp_1,
+						const unsigned* pos_i_2p_0, const float* w_i_2p_0,
+						const unsigned* pos_i_2pp_0, const float* w_i_2pp_0,
+						const unsigned* pos_i_2p_1, const float* w_i_2p_1,
+						const unsigned* pos_i_2pp_1, const float* w_i_2pp_1,
+						gpu_stream_t stream);
+void gpu_cmg_destroy(gpu_cmg* cmg);
+size_t gpu_cmg_device_bytes(const gpu_cmg* cmg);
+bool gpu_cmg_sync_volt(const gpu_core_grid& g_base, const float* base_volt, const gpu_core_grid& g_inner,
+					   float* inner_volt, unsigned rPos, gpu_stream_t stream);
+bool gpu_cmg_interp_volt(const gpu_cmg* cmg, const gpu_core_grid& g_base, float* base_volt,
+						 const gpu_core_grid& g_inner, const float* inner_volt, unsigned rStart, unsigned rStop,
+						 gpu_stream_t stream);
+bool gpu_cmg_interp_curr(const gpu_cmg* cmg, const gpu_core_grid& g_base, float* base_curr,
+						 const gpu_core_grid& g_inner, const float* inner_curr, unsigned rStart, unsigned rStop,
+						 gpu_stream_t stream);
+
 // ---- Energy for the end criteria (kernels_reduce.cu) ---------------------
 //
 // E = sum of volt^2 and H = sum of curr^2 over n < 3, i < nx-1, j < ny-1,

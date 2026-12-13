@@ -9,5 +9,4 @@
 # broken:  fails before its first Run() on every engine; checked on the GPU
 #          and the multithreaded engine, which must fail the same way.
 
-Cylindrical_Cavity               | refused | cylindrical coordinates   | cylindrical coordinates
 Debye_Substrate                  | broken  | object of type 'numpy.float64' has no len() | CSXCAD's SetDispersiveMaterialProperty rejects numpy floats

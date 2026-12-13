@@ -70,11 +70,22 @@ public:
 	//! Threads the setup used (after CalcECOperator), for host-side work.
 	unsigned int GetNumThreads() const {return m_numThreads;}
 
+	//! Static helpers working on any Operator_Multithread (Operator_GPU,
+	//! Operator_Cylinder, Operator_CylinderMultiGrid).
+	static void FlattenOperatorCoefficients(const Operator_Multithread* op, unsigned int n, CoeffKind kind,
+											float* dst, unsigned int nzp, unsigned int numThreads = 0);
+	static bool CompressOperatorCoefficients(const Operator_Multithread* op, std::vector<float> rows[2],
+											 std::vector<unsigned int> idx[2], unsigned int nzp,
+											 size_t maxRows, size_t distinct[2]);
+	static FDTD_FLOAT GetOperatorCoeff(const Operator_Multithread* op, CoeffKind kind, unsigned int n,
+									   unsigned int x, unsigned int y, unsigned int z);
+	static unsigned int GetOperatorNumThreads(const Operator_Multithread* op);
+
 protected:
 	Operator_GPU();
 
-	void FlattenLines(unsigned int n, CoeffKind kind, float* dst, unsigned int nzp,
-					  unsigned int startX, unsigned int stopX) const;
+	static void FlattenOperatorLines(const Operator_Multithread* op, unsigned int n, CoeffKind kind, float* dst,
+									 unsigned int nzp, unsigned int startX, unsigned int stopX);
 };
 
 #endif // OPERATOR_GPU_H

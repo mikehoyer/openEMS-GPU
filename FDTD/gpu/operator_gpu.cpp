@@ -54,27 +54,38 @@ const char* Operator_GPU::CoeffName(CoeffKind kind)
 	return names[kind];
 }
 
-FDTD_FLOAT Operator_GPU::GetCoeff(CoeffKind kind, unsigned int n, unsigned int x, unsigned int y, unsigned int z) const
+FDTD_FLOAT Operator_GPU::GetOperatorCoeff(const Operator_Multithread* op, CoeffKind kind, unsigned int n,
+										  unsigned int x, unsigned int y, unsigned int z)
 {
 	switch (kind)
 	{
 	case COEFF_VV:
-		return GetVV(n, x, y, z);
+		return op->GetVV(n, x, y, z);
 	case COEFF_VI:
-		return GetVI(n, x, y, z);
+		return op->GetVI(n, x, y, z);
 	case COEFF_II:
-		return GetII(n, x, y, z);
+		return op->GetII(n, x, y, z);
 	default:
-		return GetIV(n, x, y, z);
+		return op->GetIV(n, x, y, z);
 	}
 }
 
-void Operator_GPU::FlattenLines(unsigned int n, CoeffKind kind, float* dst, unsigned int nzp,
-								unsigned int startX, unsigned int stopX) const
+unsigned int Operator_GPU::GetOperatorNumThreads(const Operator_Multithread* op)
 {
-	const unsigned int ny = numLines[1];
-	const unsigned int nz = numLines[2];
-	if (m_Use_Compression)
+	return op ? op->m_numThreads : 1;
+}
+
+FDTD_FLOAT Operator_GPU::GetCoeff(CoeffKind kind, unsigned int n, unsigned int x, unsigned int y, unsigned int z) const
+{
+	return GetOperatorCoeff(this, kind, n, x, y, z);
+}
+
+void Operator_GPU::FlattenOperatorLines(const Operator_Multithread* op, unsigned int n, CoeffKind kind, float* dst,
+										unsigned int nzp, unsigned int startX, unsigned int stopX)
+{
+	const unsigned int ny = op->numLines[1];
+	const unsigned int nz = op->numLines[2];
+	if (op->m_Use_Compression)
 	{
 		// The compressed store: z = lane*numVectors + kv lives in lane `lane`
 		// of the f4vector at m_Op_index(x, y, kv), as in GetVV().
@@ -82,26 +93,27 @@ void Operator_GPU::FlattenLines(unsigned int n, CoeffKind kind, float* dst, unsi
 		switch (kind)
 		{
 		case COEFF_VV:
-			arr = &f4_vv_Compressed[n];
+			arr = &op->f4_vv_Compressed[n];
 			break;
 		case COEFF_VI:
-			arr = &f4_vi_Compressed[n];
+			arr = &op->f4_vi_Compressed[n];
 			break;
 		case COEFF_II:
-			arr = &f4_ii_Compressed[n];
+			arr = &op->f4_ii_Compressed[n];
 			break;
 		default:
-			arr = &f4_iv_Compressed[n];
+			arr = &op->f4_iv_Compressed[n];
 			break;
 		}
 		const f4vector* c = arr->data();
+		const unsigned int numVectors = op->numVectors;
 		for (unsigned int x = startX; x < stopX; ++x)
 			for (unsigned int y = 0; y < ny; ++y)
 			{
 				float* row = dst + ((size_t)x * ny + y) * nzp;
 				for (unsigned int kv = 0; kv < numVectors; ++kv)
 				{
-					const f4vector& v = c[m_Op_index(x, y, kv)];
+					const f4vector& v = c[op->m_Op_index(x, y, kv)];
 					for (unsigned int lane = 0; lane < 4; ++lane)
 					{
 						unsigned int z = lane * numVectors + kv;
@@ -119,23 +131,23 @@ void Operator_GPU::FlattenLines(unsigned int n, CoeffKind kind, float* dst, unsi
 		{
 			float* row = dst + ((size_t)x * ny + y) * nzp;
 			for (unsigned int z = 0; z < nz; ++z)
-				row[z] = GetCoeff(kind, n, x, y, z);
+				row[z] = GetOperatorCoeff(op, kind, n, x, y, z);
 			if (nzp > nz)
 				memset(row + nz, 0, (nzp - nz) * sizeof(float));
 		}
 }
 
-void Operator_GPU::FlattenCoefficients(unsigned int n, CoeffKind kind, float* dst, unsigned int nzp,
-									   unsigned int numThreads) const
+void Operator_GPU::FlattenOperatorCoefficients(const Operator_Multithread* op, unsigned int n, CoeffKind kind,
+											   float* dst, unsigned int nzp, unsigned int numThreads)
 {
-	const unsigned int nx = numLines[0];
+	const unsigned int nx = op->numLines[0];
 	if (numThreads == 0 || numThreads > AvailableThreads())
 		numThreads = AvailableThreads();
 	if (numThreads > nx)
 		numThreads = nx;
 	if (numThreads <= 1)
 	{
-		FlattenLines(n, kind, dst, nzp, 0, nx);
+		FlattenOperatorLines(op, n, kind, dst, nzp, 0, nx);
 		return;
 	}
 	std::vector<unsigned int> jobs = AssignJobs2Threads(nx, numThreads, true);
@@ -144,10 +156,16 @@ void Operator_GPU::FlattenCoefficients(unsigned int n, CoeffKind kind, float* ds
 	for (size_t t = 0; t < jobs.size(); ++t)
 	{
 		unsigned int stop = start + jobs[t];
-		threads.create_thread([=]() { FlattenLines(n, kind, dst, nzp, start, stop); });
+		threads.create_thread([=]() { FlattenOperatorLines(op, n, kind, dst, nzp, start, stop); });
 		start = stop;
 	}
 	threads.join_all();
+}
+
+void Operator_GPU::FlattenCoefficients(unsigned int n, CoeffKind kind, float* dst, unsigned int nzp,
+									   unsigned int numThreads) const
+{
+	FlattenOperatorCoefficients(this, n, kind, dst, nzp, numThreads);
 }
 
 namespace
@@ -246,8 +264,9 @@ private:
 };
 }
 
-bool Operator_GPU::CompressCoefficients(std::vector<float> rows[2], std::vector<unsigned int> idx[2],
-										unsigned int nzp, size_t maxRows, size_t distinct[2]) const
+bool Operator_GPU::CompressOperatorCoefficients(const Operator_Multithread* op, std::vector<float> rows[2],
+												std::vector<unsigned int> idx[2], unsigned int nzp, size_t maxRows,
+												size_t distinct[2])
 {
 	for (int h = 0; h < 2; ++h)
 	{
@@ -255,20 +274,21 @@ bool Operator_GPU::CompressCoefficients(std::vector<float> rows[2], std::vector<
 		idx[h].clear();
 		distinct[h] = 0;
 	}
-	if (!m_Use_Compression)
+	if (!op->m_Use_Compression)
 		return false;
-	const unsigned int nx = numLines[0], ny = numLines[1], nz = numLines[2];
-	const size_t nvec = f4_vv_Compressed[0].size();
+	const unsigned int nx = op->numLines[0], ny = op->numLines[1], nz = op->numLines[2];
+	const unsigned int numVectors = op->numVectors;
+	const size_t nvec = op->f4_vv_Compressed[0].size();
 	const unsigned int UNSET = ~0u;
 	// per half step: the coefficient pair and, filled on first use, the
 	// row of lane l of SSE vector r
 	const std::vector<f4vector, aligned_allocator<f4vector> >* arr[2][2][3];
 	for (int n = 0; n < 3; ++n)
 	{
-		arr[0][0][n] = &f4_vv_Compressed[n];
-		arr[0][1][n] = &f4_vi_Compressed[n];
-		arr[1][0][n] = &f4_ii_Compressed[n];
-		arr[1][1][n] = &f4_iv_Compressed[n];
+		arr[0][0][n] = &op->f4_vv_Compressed[n];
+		arr[0][1][n] = &op->f4_vi_Compressed[n];
+		arr[1][0][n] = &op->f4_ii_Compressed[n];
+		arr[1][1][n] = &op->f4_iv_Compressed[n];
 	}
 	bool half_ok[2] = {true, true};
 	auto compress_half = [&](int h) {
@@ -287,7 +307,7 @@ bool Operator_GPU::CompressCoefficients(std::vector<float> rows[2], std::vector<
 				unsigned int kv = 0, lane = 0;
 				for (unsigned int z = 0; z < nz; ++z)
 				{
-					const size_t vec_idx = (size_t)m_Op_index(x, y, kv);
+					const size_t vec_idx = (size_t)op->m_Op_index(x, y, kv);
 					const size_t p = vec_idx * 4 + lane;
 					unsigned int r = lane_row[p];
 					if (r == UNSET)
@@ -358,4 +378,10 @@ bool Operator_GPU::CompressCoefficients(std::vector<float> rows[2], std::vector<
 		}
 	}
 	return ok;
+}
+
+bool Operator_GPU::CompressCoefficients(std::vector<float> rows[2], std::vector<unsigned int> idx[2],
+										unsigned int nzp, size_t maxRows, size_t distinct[2]) const
+{
+	return CompressOperatorCoefficients(this, rows, idx, nzp, maxRows, distinct);
 }

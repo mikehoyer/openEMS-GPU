@@ -16,21 +16,24 @@
 */
 
 #include "engine_interface_gpu.h"
-#include "operator_gpu.h"
+#include "FDTD/operator_multithread.h"
+#include "FDTD/operator_cylinder.h"
 #include "engine_gpu.h"
 
 #include <stdexcept>
 
-Engine_Interface_GPU::Engine_Interface_GPU(Operator_GPU* op) : Engine_Interface_FDTD(op)
+Engine_Interface_GPU::Engine_Interface_GPU(Operator_Multithread* op) : Engine_Interface_FDTD(op)
 {
 	m_Eng_GPU = dynamic_cast<Engine_GPU*>(op->GetEngine());
 	if (m_Eng_GPU == NULL)
 		throw std::runtime_error("Engine_Interface_GPU::Engine_Interface_GPU: Error: GPU engine is not set!");
+	m_Op_Cyl = dynamic_cast<Operator_Cylinder*>(op);
 }
 
 Engine_Interface_GPU::~Engine_Interface_GPU()
 {
 	m_Eng_GPU = NULL;
+	m_Op_Cyl = NULL;
 }
 
 double Engine_Interface_GPU::CalcFastEnergy() const
@@ -40,4 +43,30 @@ double Engine_Interface_GPU::CalcFastEnergy() const
 	double e = 0, h = 0;
 	m_Eng_GPU->CalcFastEnergy(&e, &h);
 	return EPS0 * e + MUE0 * h;
+}
+
+double* Engine_Interface_GPU::GetHField(const unsigned int* pos, double* out) const
+{
+	if (!m_Op_Cyl || !m_Op_Cyl->GetClosedAlpha())
+		return Engine_Interface_FDTD::GetHField(pos, out);
+
+	unsigned int iPos[] = {pos[0], pos[1], pos[2]};
+	if ((m_InterpolType == CELL_INTERPOLATE) && (pos[1] == m_Op->GetNumberOfLines(1)))
+		iPos[1] = 0;
+	if ((m_InterpolType == NODE_INTERPOLATE) && (iPos[1] == 0))
+		iPos[1] = m_Op->GetNumberOfLines(1);
+	return Engine_Interface_FDTD::GetHField(iPos, out);
+}
+
+double* Engine_Interface_GPU::GetRawInterpolatedField(const unsigned int* pos, double* out, int type) const
+{
+	if (!m_Op_Cyl || !m_Op_Cyl->GetClosedAlpha())
+		return Engine_Interface_FDTD::GetRawInterpolatedField(pos, out, type);
+
+	unsigned int iPos[] = {pos[0], pos[1], pos[2]};
+	if ((m_InterpolType == NODE_INTERPOLATE) && (pos[1] == 0))
+		iPos[1] = m_Op->GetNumberOfLines(1);
+	if ((m_InterpolType == CELL_INTERPOLATE) && (pos[1] == m_Op->GetNumberOfLines(1)))
+		iPos[1] = 0;
+	return Engine_Interface_FDTD::GetRawInterpolatedField(iPos, out, type);
 }

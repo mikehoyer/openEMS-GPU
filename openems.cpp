@@ -53,6 +53,7 @@
 #ifdef OPENEMS_WITH_GPU
 #include "FDTD/gpu/gpu_backend.h"
 #include "FDTD/gpu/operator_gpu.h"
+#include "FDTD/gpu/engine_gpu.h"
 #include "FDTD/gpu/engine_interface_gpu.h"
 #include "FDTD/gpu/processfields_fd_gpu.h"
 #endif
@@ -505,6 +506,35 @@ void openEMS::SetupAbsorbingSheets()
 
 Engine_Interface_FDTD* openEMS::NewEngineInterface(int multigridlevel)
 {
+#ifdef OPENEMS_WITH_GPU
+	if (m_engine == EngineType_GPU)
+	{
+		Operator* targetOp = FDTD_Op;
+		Operator_CylinderMultiGrid* op_cyl_mg = dynamic_cast<Operator_CylinderMultiGrid*>(FDTD_Op);
+		while (op_cyl_mg && multigridlevel > 0)
+		{
+			if (op_cyl_mg->GetMultiGridLevel() == multigridlevel)
+			{
+				if (g_settings.GetVerboseLevel() > 0)
+					cout << __func__ << ": Operator with requested multi-grid level found." << endl;
+				targetOp = op_cyl_mg;
+				break;
+			}
+			Operator_Cylinder* op_cyl_inner = op_cyl_mg->GetInnerOperator();
+			op_cyl_mg = dynamic_cast<Operator_CylinderMultiGrid*>(op_cyl_inner);
+			if (op_cyl_mg == NULL)
+			{
+				if (g_settings.GetVerboseLevel() > 0)
+					cout << __func__ << ": Operator with highest multi-grid level chosen." << endl;
+				targetOp = op_cyl_inner;
+				break;
+			}
+		}
+		Operator_Multithread* op_mt = dynamic_cast<Operator_Multithread*>(targetOp);
+		if (op_mt)
+			return new Engine_Interface_GPU(op_mt);
+	}
+#endif
 	Operator_CylinderMultiGrid* op_cyl_mg = dynamic_cast<Operator_CylinderMultiGrid*>(FDTD_Op);
 	while (op_cyl_mg && multigridlevel>0)
 	{
@@ -1275,16 +1305,6 @@ int openEMS::SetupFDTD()
 	if (m_debugCSX)
 		m_CSX->Write2XML("debugCSX.xml");
 
-#ifdef OPENEMS_WITH_GPU
-	if (CylinderCoords && (m_engine==EngineType_GPU))
-	{
-		cerr << "openEMS::SetupFDTD: Error: not supported by the GPU engine: cylindrical coordinates; "
-			 << "run this model with a CPU engine (--engine=multithreaded)" << endl;
-		Signal::SetupHandlerForSIGINT(SIGNAL_ORIGINAL);
-		return 4;
-	}
-#endif
-
 	//*************** setup operator ************//
 	if (SetupOperator()==false)
 	{
@@ -1442,6 +1462,16 @@ int openEMS::SetupFDTD()
 	}
 
 	//create FDTD engine
+#ifdef OPENEMS_WITH_GPU
+	if (m_engine == EngineType_GPU && CylinderCoords)
+	{
+		Operator_Multithread* op_mt = dynamic_cast<Operator_Multithread*>(FDTD_Op);
+		FDTD_Eng = op_mt ? Engine_GPU::New(op_mt) : NULL;
+		if (FDTD_Eng)
+			FDTD_Op->SetEngine(FDTD_Eng);
+	}
+	else
+#endif
 	FDTD_Eng = FDTD_Op->CreateEngine();
 	if (FDTD_Eng==NULL) // the engine has said why (only the GPU engine can refuse a model)
 	{

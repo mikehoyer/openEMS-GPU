@@ -58,6 +58,7 @@ public:
 
 	virtual Engine* CreateEngine();
 	virtual Engine* GetEngine() const {return m_Engine;}
+	virtual void SetEngine(Engine* eng) {m_Engine = eng;}
 
 	virtual bool SetGeometryCSX(ContinuousStructure* geo);
 

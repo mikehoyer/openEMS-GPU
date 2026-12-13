@@ -27,6 +27,7 @@
 #include <vector>
 
 class Operator_Extension;
+class Operator_CylinderMultiGrid;
 class Engine_GPU;
 
 //! Base of the GPU engine extensions: an Engine_Extension whose hooks launch
@@ -99,8 +100,11 @@ class Engine_GPU : public Engine
 {
 public:
 	//! Create and initialise the engine, upload the operator. Returns NULL
-	//! with a one-line reason on stderr on any failure.
-	static Engine_GPU* New(const Operator_GPU* op);
+	//! with a one-line reason on stderr on any failure. Accepts Operator_GPU,
+	//! Operator_Cylinder, or Operator_CylinderMultiGrid. When shared_stream is
+	//! non-NULL (inner cylindrical multigrid child), reuses shared_device and
+	//! shared_stream without destroying them.
+	static Engine_GPU* New(const Operator_Multithread* op, gpu_stream_t shared_stream = NULL, int shared_device = -1);
 	virtual ~Engine_GPU();
 
 	virtual void Reset();
@@ -283,10 +287,11 @@ public:
 	bool DownloadFields(float* volt, float* curr) const;
 
 protected:
-	Engine_GPU(const Operator_GPU* op);
+	Engine_GPU(const Operator_Multithread* op, gpu_stream_t shared_stream = NULL, int shared_device = -1);
 
 	bool Setup(std::string& err);
 	bool SetupDevice(std::string& err);
+	bool SetupCMG(std::string& err);
 	bool UploadCoefficients(std::string& err);
 	bool UploadCompressed(std::string& err);
 	size_t CoeffIndexBytes(int h) const;
@@ -333,12 +338,25 @@ protected:
 	bool StepFused2(bool capturing);
 	bool StepFused1(bool capturing);
 	bool StepSplit(bool capturing);
+	bool StepVoltHalf(bool capturing);
+	bool StepCurrHalf(bool capturing);
+	void SyncCMGToBase();
+	bool UpdateFootprintRecursive();
+	bool QueueMirrorRefreshRecursive();
+	void FinishMirrorRefreshRecursive();
+	void AdvanceTSRecursive(unsigned int delta);
 
-	const Operator_GPU* m_Op_GPU;
+	const Operator_Multithread* m_Op_MT;
+	const Operator_CylinderMultiGrid* m_Op_CMG;
+	Engine_GPU* m_cmg_inner;
+	gpu_cmg* m_cmg;
 	gpu_core_grid m_grid;
 	int m_device;
+	int m_shared_device;
 	gpu_stream_t m_stream;
+	gpu_stream_t m_shared_stream;
 	bool m_stream_valid;
+	bool m_owns_stream;
 
 	float* d_volt;
 	float* d_curr;

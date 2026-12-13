@@ -20,7 +20,8 @@
 
 #include "FDTD/engine_interface_fdtd.h"
 
-class Operator_GPU;
+class Operator_Multithread;
+class Operator_Cylinder;
 class Engine_GPU;
 
 //! Engine interface of the GPU engine.
@@ -31,19 +32,26 @@ class Engine_GPU;
 	directly. Only the end-criteria energy is the engine's own: a reduction
 	of the device fields (Engine_GPU::CalcFastEnergy), the basic engine's
 	formula to rounding, independent of how much the mirror holds.
+	For cylindrical operators with closedAlpha, GetHField and
+	GetRawInterpolatedField apply the same alpha wrap as
+	Engine_Interface_Cylindrical_FDTD.
 */
 class Engine_Interface_GPU : public Engine_Interface_FDTD
 {
 public:
-	Engine_Interface_GPU(Operator_GPU* op);
+	Engine_Interface_GPU(Operator_Multithread* op);
 	virtual ~Engine_Interface_GPU();
 
 	virtual double CalcFastEnergy() const;
+	virtual double* GetHField(const unsigned int* pos, double* out) const;
 
 	Engine_GPU* GetEngineGPU() const {return m_Eng_GPU;}
 
 protected:
+	virtual double* GetRawInterpolatedField(const unsigned int* pos, double* out, int type) const;
+
 	Engine_GPU* m_Eng_GPU;
+	Operator_Cylinder* m_Op_Cyl;
 };
 
 #endif // ENGINE_INTERFACE_GPU_H

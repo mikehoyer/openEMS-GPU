@@ -39,6 +39,7 @@ protected:
 
 class Operator_SSE_Compressed : public Operator_sse
 {
+	friend class Operator_GPU;
 public:
 	//! Create a new operator
 	static Operator_SSE_Compressed* New();

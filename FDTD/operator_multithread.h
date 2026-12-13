@@ -26,6 +26,7 @@ class Operator_Multithread : public Operator_SSE_Compressed
 {
 	friend class Engine_Multithread;
 	friend class Operator_Thread;
+	friend class Operator_GPU;
 public:
 	//! Create a new operator
 	static Operator_Multithread* New(unsigned int numThreads = 0);

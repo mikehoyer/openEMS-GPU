@@ -1797,6 +1797,387 @@ bool gpu_ss_download(const gpu_ss* ss, float* out, gpu_stream_t stream)
 		   && gpu_stream_sync(stream);
 }
 
+// ---- Cylindrical coordinates extension ------------------------------------
+
+namespace
+{
+const unsigned CYL_BLOCK = 128;
+
+__global__ void __launch_bounds__(CYL_BLOCK)
+k_cyl_r0(unsigned ny, unsigned nz, unsigned nzp, size_t comp, const float* __restrict__ vv_r0,
+		 const float* __restrict__ vi_r0, float* __restrict__ volt, const float* __restrict__ curr)
+{
+	const unsigned k = blockIdx.x * CYL_BLOCK + threadIdx.x;
+	if (k >= nz)
+		return;
+	float* __restrict__ Vy = volt + comp;
+	float* __restrict__ Vz = volt + 2 * comp;
+	const float* __restrict__ Iy = curr + comp;
+	float v = Vz[k] * vv_r0[k];
+	const float vi = vi_r0[k];
+	for (unsigned j = 0; j + 1 < ny; ++j)
+		v += vi * Iy[(size_t)j * nzp + k];
+	for (unsigned j = 0; j < ny; ++j)
+	{
+		const size_t idx = (size_t)j * nzp + k;
+		Vy[idx] = 0.0f;
+		Vz[idx] = v;
+	}
+}
+
+__global__ void __launch_bounds__(CYL_BLOCK)
+k_cyl_close_volt(unsigned nx, unsigned ny, unsigned nz, unsigned nzp, size_t comp, float* __restrict__ volt)
+{
+	const unsigned tid = blockIdx.x * CYL_BLOCK + threadIdx.x;
+	const unsigned total = nx * nz;
+	if (tid >= total)
+		return;
+	const unsigned i = tid / nz;
+	const unsigned k = tid % nz;
+	const size_t plane = (size_t)ny * nzp;
+	const size_t dst = (size_t)i * plane + k;
+	const size_t src = (size_t)i * plane + (size_t)(ny - 2) * nzp + k;
+	volt[dst] = volt[src];
+	volt[2 * comp + dst] = volt[2 * comp + src];
+}
+
+__global__ void __launch_bounds__(CYL_BLOCK)
+k_cyl_close_curr(unsigned nx, unsigned ny, unsigned nz, unsigned nzp, size_t comp, float* __restrict__ curr)
+{
+	const unsigned tid = blockIdx.x * CYL_BLOCK + threadIdx.x;
+	const unsigned nxm = nx - 1;
+	const unsigned nzm = nz - 1;
+	const unsigned total = nxm * nzm;
+	if (tid >= total)
+		return;
+	const unsigned i = tid / nzm;
+	const unsigned k = tid % nzm;
+	const size_t plane = (size_t)ny * nzp;
+	const size_t src = (size_t)i * plane + k;
+	const size_t dst = (size_t)i * plane + (size_t)(ny - 2) * nzp + k;
+	curr[dst] = curr[src];
+	curr[2 * comp + dst] = curr[2 * comp + src];
+}
+
+__global__ void __launch_bounds__(CYL_BLOCK)
+k_cmg_sync_volt(unsigned rPos, unsigned nHalf, unsigned nz, unsigned base_ny, unsigned base_nzp, size_t base_comp,
+				unsigned inner_ny, unsigned inner_nzp, size_t inner_comp, const float* __restrict__ base_volt,
+				float* __restrict__ inner_volt)
+{
+	const unsigned tid = blockIdx.x * CYL_BLOCK + threadIdx.x;
+	const unsigned total = nHalf * nz;
+	if (tid >= total)
+		return;
+	const unsigned j_half = tid / nz;
+	const unsigned k = tid % nz;
+	const unsigned j = j_half * 2;
+	const size_t b0 = ((size_t)rPos * base_ny + j) * base_nzp + k;
+	const size_t b1 = b0 + base_nzp;
+	const size_t in = ((size_t)rPos * inner_ny + j_half) * inner_nzp + k;
+	inner_volt[in] = 0.0f;
+	inner_volt[2 * inner_comp + in] = base_volt[2 * base_comp + b0];
+	inner_volt[inner_comp + in] = base_volt[base_comp + b0] + base_volt[base_comp + b1];
+}
+
+__global__ void __launch_bounds__(CYL_BLOCK)
+k_cmg_interp(unsigned rStart, unsigned rCount, unsigned base_ny, unsigned nz, unsigned base_nzp, size_t base_comp,
+			 unsigned inner_ny, unsigned inner_nzp, size_t inner_comp,
+			 const unsigned* __restrict__ p2p0, const float* __restrict__ w2p0,
+			 const unsigned* __restrict__ p2pp0, const float* __restrict__ w2pp0,
+			 const unsigned* __restrict__ p2p1, const float* __restrict__ w2p1,
+			 const unsigned* __restrict__ p2pp1, const float* __restrict__ w2pp1,
+			 float* __restrict__ base_f, const float* __restrict__ inner_f)
+{
+	const size_t tid = (size_t)blockIdx.x * CYL_BLOCK + threadIdx.x;
+	const size_t total = (size_t)rCount * base_ny * nz;
+	if (tid >= total)
+		return;
+	const unsigned k = (unsigned)(tid % nz);
+	const size_t rj = tid / nz;
+	const unsigned j = (unsigned)(rj % base_ny);
+	const unsigned r = rStart + (unsigned)(rj / base_ny);
+
+	const size_t dst = ((size_t)r * base_ny + j) * base_nzp + k;
+	const size_t in_r = (size_t)r * inner_ny;
+
+	const size_t sp0 = (in_r + p2p0[j]) * inner_nzp + k;
+	const size_t spp0 = (in_r + p2pp0[j]) * inner_nzp + k;
+	const float wp0 = w2p0[j];
+	const float wpp0 = w2pp0[j];
+	base_f[dst] = wp0 * inner_f[sp0] + wpp0 * inner_f[spp0];
+	base_f[2 * base_comp + dst] = wp0 * inner_f[2 * inner_comp + sp0] + wpp0 * inner_f[2 * inner_comp + spp0];
+
+	const size_t sp1 = (in_r + p2p1[j]) * inner_nzp + k;
+	const size_t spp1 = (in_r + p2pp1[j]) * inner_nzp + k;
+	base_f[base_comp + dst] = w2p1[j] * inner_f[inner_comp + sp1] + w2pp1[j] * inner_f[inner_comp + spp1];
+}
+} // namespace
+
+struct gpu_cyl
+{
+	gpu_core_grid grid;
+	bool closed_alpha;
+	bool r0_included;
+	size_t bytes;
+	float* d_vv_r0;
+	float* d_vi_r0;
+};
+
+size_t gpu_cyl_bytes_needed(const gpu_core_grid& g, bool r0_included)
+{
+	return r0_included ? (size_t)2 * g.nz * sizeof(float) : 0;
+}
+
+void gpu_cyl_destroy(gpu_cyl* c)
+{
+	if (!c)
+		return;
+	gpu_free(c->d_vv_r0);
+	gpu_free(c->d_vi_r0);
+	delete c;
+}
+
+gpu_cyl* gpu_cyl_create(const gpu_core_grid& g, bool closed_alpha, bool r0_included, const float* vv_r0,
+						const float* vi_r0, gpu_stream_t stream)
+{
+	if (r0_included && g.nz > 0 && (!vv_r0 || !vi_r0))
+	{
+		GPU_CHECK(gpuErrorInvalidValue);
+		return NULL;
+	}
+	gpu_cyl* c = new (std::nothrow) gpu_cyl();
+	if (!c)
+	{
+		GPU_CHECK(gpuErrorInvalidValue);
+		return NULL;
+	}
+	c->grid = g;
+	c->closed_alpha = closed_alpha;
+	c->r0_included = r0_included;
+	if (r0_included && g.nz > 0)
+	{
+		const size_t nb = (size_t)g.nz * sizeof(float);
+		bool ok = gpu_malloc((void**)&c->d_vv_r0, nb) && gpu_malloc((void**)&c->d_vi_r0, nb)
+				  && gpu_memcpy_h2d(c->d_vv_r0, vv_r0, nb, stream)
+				  && gpu_memcpy_h2d(c->d_vi_r0, vi_r0, nb, stream)
+				  && gpu_stream_sync(stream);
+		if (!ok)
+		{
+			gpu_cyl_destroy(c);
+			return NULL;
+		}
+		c->bytes = 2 * nb;
+	}
+	return c;
+}
+
+size_t gpu_cyl_device_bytes(const gpu_cyl* c)
+{
+	return c ? c->bytes : 0;
+}
+
+bool gpu_cyl_post_volt(const gpu_cyl* c, float* volt, const float* curr, gpu_stream_t stream)
+{
+	if (!c || !volt || !curr)
+		return GPU_CHECK(gpuErrorInvalidValue);
+	if (!c->closed_alpha)
+		return true;
+	const gpu_core_grid& g = c->grid;
+	const size_t comp = (size_t)g.nx * g.ny * g.nzp;
+	if (c->r0_included && g.nz > 0)
+	{
+		const unsigned blocks = (g.nz + CYL_BLOCK - 1) / CYL_BLOCK;
+		k_cyl_r0<<<blocks, CYL_BLOCK, 0, to_stream(stream)>>>(g.ny, g.nz, g.nzp, comp, c->d_vv_r0, c->d_vi_r0, volt,
+															  curr);
+		if (!GPU_CHECK_LAUNCH())
+			return false;
+	}
+	if (g.nx > 0 && g.ny >= 2 && g.nz > 0)
+	{
+		const unsigned total = g.nx * g.nz;
+		const unsigned blocks = (total + CYL_BLOCK - 1) / CYL_BLOCK;
+		k_cyl_close_volt<<<blocks, CYL_BLOCK, 0, to_stream(stream)>>>(g.nx, g.ny, g.nz, g.nzp, comp, volt);
+		if (!GPU_CHECK_LAUNCH())
+			return false;
+	}
+	return true;
+}
+
+bool gpu_cyl_post_curr(const gpu_cyl* c, float* curr, gpu_stream_t stream)
+{
+	if (!c || !curr)
+		return GPU_CHECK(gpuErrorInvalidValue);
+	if (!c->closed_alpha || c->grid.nx < 2 || c->grid.ny < 2 || c->grid.nz < 2)
+		return true;
+	const gpu_core_grid& g = c->grid;
+	const size_t comp = (size_t)g.nx * g.ny * g.nzp;
+	const unsigned total = (g.nx - 1) * (g.nz - 1);
+	const unsigned blocks = (total + CYL_BLOCK - 1) / CYL_BLOCK;
+	k_cyl_close_curr<<<blocks, CYL_BLOCK, 0, to_stream(stream)>>>(g.nx, g.ny, g.nz, g.nzp, comp, curr);
+	return GPU_CHECK_LAUNCH();
+}
+
+struct gpu_cmg
+{
+	unsigned base_ny;
+	size_t bytes;
+	unsigned* d_pos_v_2p[2];
+	unsigned* d_pos_v_2pp[2];
+	float* d_w_v_2p[2];
+	float* d_w_v_2pp[2];
+	unsigned* d_pos_i_2p[2];
+	unsigned* d_pos_i_2pp[2];
+	float* d_w_i_2p[2];
+	float* d_w_i_2pp[2];
+};
+
+size_t gpu_cmg_bytes_needed(unsigned base_ny)
+{
+	return (size_t)base_ny * (8 * sizeof(unsigned) + 8 * sizeof(float));
+}
+
+void gpu_cmg_destroy(gpu_cmg* cmg)
+{
+	if (!cmg)
+		return;
+	for (int d = 0; d < 2; ++d)
+	{
+		gpu_free(cmg->d_pos_v_2p[d]);
+		gpu_free(cmg->d_pos_v_2pp[d]);
+		gpu_free(cmg->d_w_v_2p[d]);
+		gpu_free(cmg->d_w_v_2pp[d]);
+		gpu_free(cmg->d_pos_i_2p[d]);
+		gpu_free(cmg->d_pos_i_2pp[d]);
+		gpu_free(cmg->d_w_i_2p[d]);
+		gpu_free(cmg->d_w_i_2pp[d]);
+	}
+	delete cmg;
+}
+
+gpu_cmg* gpu_cmg_create(unsigned base_ny,
+						const unsigned* pos_v_2p_0, const float* w_v_2p_0,
+						const unsigned* pos_v_2pp_0, const float* w_v_2pp_0,
+						const unsigned* pos_v_2p_1, const float* w_v_2p_1,
+						const unsigned* pos_v_2pp_1, const float* w_v_2pp_1,
+						const unsigned* pos_i_2p_0, const float* w_i_2p_0,
+						const unsigned* pos_i_2pp_0, const float* w_i_2pp_0,
+						const unsigned* pos_i_2p_1, const float* w_i_2p_1,
+						const unsigned* pos_i_2pp_1, const float* w_i_2pp_1,
+						gpu_stream_t stream)
+{
+	if (base_ny == 0)
+	{
+		GPU_CHECK(gpuErrorInvalidValue);
+		return NULL;
+	}
+	gpu_cmg* cmg = new (std::nothrow) gpu_cmg();
+	if (!cmg)
+	{
+		GPU_CHECK(gpuErrorInvalidValue);
+		return NULL;
+	}
+	cmg->base_ny = base_ny;
+	const unsigned* pv2p[2] = {pos_v_2p_0, pos_v_2p_1};
+	const unsigned* pv2pp[2] = {pos_v_2pp_0, pos_v_2pp_1};
+	const float* wv2p[2] = {w_v_2p_0, w_v_2p_1};
+	const float* wv2pp[2] = {w_v_2pp_0, w_v_2pp_1};
+	const unsigned* pi2p[2] = {pos_i_2p_0, pos_i_2p_1};
+	const unsigned* pi2pp[2] = {pos_i_2pp_0, pos_i_2pp_1};
+	const float* wi2p[2] = {w_i_2p_0, w_i_2p_1};
+	const float* wi2pp[2] = {w_i_2pp_0, w_i_2pp_1};
+	const size_t bu = (size_t)base_ny * sizeof(unsigned);
+	const size_t bf = (size_t)base_ny * sizeof(float);
+	bool ok = true;
+	for (int d = 0; ok && d < 2; ++d)
+	{
+		ok = gpu_malloc((void**)&cmg->d_pos_v_2p[d], bu) && gpu_malloc((void**)&cmg->d_pos_v_2pp[d], bu)
+			 && gpu_malloc((void**)&cmg->d_w_v_2p[d], bf) && gpu_malloc((void**)&cmg->d_w_v_2pp[d], bf)
+			 && gpu_malloc((void**)&cmg->d_pos_i_2p[d], bu) && gpu_malloc((void**)&cmg->d_pos_i_2pp[d], bu)
+			 && gpu_malloc((void**)&cmg->d_w_i_2p[d], bf) && gpu_malloc((void**)&cmg->d_w_i_2pp[d], bf)
+			 && gpu_memcpy_h2d(cmg->d_pos_v_2p[d], pv2p[d], bu, stream)
+			 && gpu_memcpy_h2d(cmg->d_pos_v_2pp[d], pv2pp[d], bu, stream)
+			 && gpu_memcpy_h2d(cmg->d_w_v_2p[d], wv2p[d], bf, stream)
+			 && gpu_memcpy_h2d(cmg->d_w_v_2pp[d], wv2pp[d], bf, stream)
+			 && gpu_memcpy_h2d(cmg->d_pos_i_2p[d], pi2p[d], bu, stream)
+			 && gpu_memcpy_h2d(cmg->d_pos_i_2pp[d], pi2pp[d], bu, stream)
+			 && gpu_memcpy_h2d(cmg->d_w_i_2p[d], wi2p[d], bf, stream)
+			 && gpu_memcpy_h2d(cmg->d_w_i_2pp[d], wi2pp[d], bf, stream);
+	}
+	ok = ok && gpu_stream_sync(stream);
+	if (!ok)
+	{
+		gpu_cmg_destroy(cmg);
+		return NULL;
+	}
+	cmg->bytes = gpu_cmg_bytes_needed(base_ny);
+	return cmg;
+}
+
+size_t gpu_cmg_device_bytes(const gpu_cmg* cmg)
+{
+	return cmg ? cmg->bytes : 0;
+}
+
+bool gpu_cmg_sync_volt(const gpu_core_grid& g_base, const float* base_volt, const gpu_core_grid& g_inner,
+					   float* inner_volt, unsigned rPos, gpu_stream_t stream)
+{
+	if (!base_volt || !inner_volt || rPos >= g_base.nx || rPos >= g_inner.nx || g_base.ny < 2)
+		return GPU_CHECK(gpuErrorInvalidValue);
+	const unsigned nHalf = g_base.ny / 2;	// pos[1] = 0, 2, ... < base_ny - 1
+	if (nHalf == 0 || g_base.nz == 0)
+		return true;
+	const size_t base_comp = (size_t)g_base.nx * g_base.ny * g_base.nzp;
+	const size_t inner_comp = (size_t)g_inner.nx * g_inner.ny * g_inner.nzp;
+	const unsigned total = nHalf * g_base.nz;
+	const unsigned blocks = (total + CYL_BLOCK - 1) / CYL_BLOCK;
+	k_cmg_sync_volt<<<blocks, CYL_BLOCK, 0, to_stream(stream)>>>(
+		rPos, nHalf, g_base.nz, g_base.ny, g_base.nzp, base_comp, g_inner.ny, g_inner.nzp, inner_comp, base_volt,
+		inner_volt);
+	return GPU_CHECK_LAUNCH();
+}
+
+bool gpu_cmg_interp_volt(const gpu_cmg* cmg, const gpu_core_grid& g_base, float* base_volt,
+						 const gpu_core_grid& g_inner, const float* inner_volt, unsigned rStart, unsigned rStop,
+						 gpu_stream_t stream)
+{
+	if (!cmg || !base_volt || !inner_volt || rStop > g_base.nx || rStop > g_inner.nx)
+		return GPU_CHECK(gpuErrorInvalidValue);
+	if (rStart >= rStop || g_base.ny == 0 || g_base.nz == 0)
+		return true;
+	const unsigned rCount = rStop - rStart;
+	const size_t base_comp = (size_t)g_base.nx * g_base.ny * g_base.nzp;
+	const size_t inner_comp = (size_t)g_inner.nx * g_inner.ny * g_inner.nzp;
+	const size_t total = (size_t)rCount * g_base.ny * g_base.nz;
+	const unsigned blocks = (unsigned)((total + CYL_BLOCK - 1) / CYL_BLOCK);
+	k_cmg_interp<<<blocks, CYL_BLOCK, 0, to_stream(stream)>>>(
+		rStart, rCount, g_base.ny, g_base.nz, g_base.nzp, base_comp, g_inner.ny, g_inner.nzp, inner_comp,
+		cmg->d_pos_v_2p[0], cmg->d_w_v_2p[0], cmg->d_pos_v_2pp[0], cmg->d_w_v_2pp[0],
+		cmg->d_pos_v_2p[1], cmg->d_w_v_2p[1], cmg->d_pos_v_2pp[1], cmg->d_w_v_2pp[1],
+		base_volt, inner_volt);
+	return GPU_CHECK_LAUNCH();
+}
+
+bool gpu_cmg_interp_curr(const gpu_cmg* cmg, const gpu_core_grid& g_base, float* base_curr,
+						 const gpu_core_grid& g_inner, const float* inner_curr, unsigned rStart, unsigned rStop,
+						 gpu_stream_t stream)
+{
+	if (!cmg || !base_curr || !inner_curr || rStop > g_base.nx || rStop > g_inner.nx)
+		return GPU_CHECK(gpuErrorInvalidValue);
+	if (rStart >= rStop || g_base.ny == 0 || g_base.nz == 0)
+		return true;
+	const unsigned rCount = rStop - rStart;
+	const size_t base_comp = (size_t)g_base.nx * g_base.ny * g_base.nzp;
+	const size_t inner_comp = (size_t)g_inner.nx * g_inner.ny * g_inner.nzp;
+	const size_t total = (size_t)rCount * g_base.ny * g_base.nz;
+	const unsigned blocks = (unsigned)((total + CYL_BLOCK - 1) / CYL_BLOCK);
+	k_cmg_interp<<<blocks, CYL_BLOCK, 0, to_stream(stream)>>>(
+		rStart, rCount, g_base.ny, g_base.nz, g_base.nzp, base_comp, g_inner.ny, g_inner.nzp, inner_comp,
+		cmg->d_pos_i_2p[0], cmg->d_w_i_2p[0], cmg->d_pos_i_2pp[0], cmg->d_w_i_2pp[0],
+		cmg->d_pos_i_2p[1], cmg->d_w_i_2p[1], cmg->d_pos_i_2pp[1], cmg->d_w_i_2pp[1],
+		base_curr, inner_curr);
+	return GPU_CHECK_LAUNCH();
+}
+
 bool gpu_inject_fault(gpu_stream_t stream)
 {
 	// More threads per block than any device allows: the launch fails with a

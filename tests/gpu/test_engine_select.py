@@ -7,8 +7,8 @@ not the end of the run).
               directory, loaded through LD_LIBRARY_PATH): Run(engine='gpu')
               raises ValueError naming ENABLE_GPU; the CLI there rejects
               --engine=gpu too
-  cylindrical python/Tests/Cylindrical_Cavity.py with engine='gpu': Run returns
-              4, stderr names cylindrical coordinates, the interpreter carries on
+  cylindrical python/Tests/Cylindrical_Cavity.py with engine='gpu': runs on the
+              GPU (both plain cylindrical and multigrid) and carries on
   tfsf        python/Tests/PlaneWave_TFSF.py with engine='gpu': runs on the GPU
               and the interpreter carries on
   gpu_run     a model with probes and an NF2FF FD box, engine='gpu',
@@ -190,14 +190,9 @@ def check_cylindrical(args, work):
     ''' % CYL_SCRIPT)
     rc, out, err = run_child(code, {'TMPDIR': tmp, 'TMP': tmp, 'TEMP': tmp}, cwd=tmp)
     m = re.search(r'RUN_RETURNED=(.*)', out)
-    c.expect(m is not None and m.group(1) == '4', 'Run returns 4 (got %s)' % (m.group(1) if m else 'nothing'))
-    c.expect('not supported by the GPU engine' in err and 'cylindrical coordinates' in err,
-             'stderr names cylindrical coordinates')
-    line = next((l for l in err.splitlines() if 'cylindrical coordinates' in l), '')
-    if line:
-        print('    stderr: ' + line.strip())
-    c.expect('Setup failed, error code: 4' in out, "Python's Run reports 'Setup failed, error code: 4'")
-    c.expect(not re.search(r'^Create FDTD engine \(GPU', out, re.M), 'no GPU engine was created')
+    c.expect(m is not None and m.group(1) == 'None', 'Run returns normally (got %s)' % (m.group(1) if m else 'nothing'))
+    c.expect(re.search(r'^Create FDTD engine \(GPU', out, re.M) is not None, 'GPU engine was created')
+    c.expect('not supported by the GPU engine' not in err, 'no refusal error on stderr')
     c.expect(rc == 0 and 'ALIVE' in out, 'the interpreter carries on (exit %d)' % rc)
     if c.fails:
         show_tail(out, err)

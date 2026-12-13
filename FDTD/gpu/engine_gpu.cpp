@@ -25,7 +25,10 @@
 #include "engine_gpu_ext_dispersive.h"
 #include "engine_gpu_ext_debye.h"
 #include "engine_gpu_ext_steadystate.h"
+#include "engine_gpu_ext_cylinder.h"
 #include "gpu_device_select.h"
+
+#include "FDTD/operator_cylindermultigrid.h"
 
 #include "FDTD/extensions/operator_extension.h"
 #include "FDTD/extensions/operator_ext_excitation.h"
@@ -139,25 +142,33 @@ Engine_GPU::ExtSupport Engine_GPU::ClassifyExtension(const Operator_Extension* e
 		return EXT_SUPPORTED;
 	}
 	if (dynamic_cast<const Operator_Ext_Cylinder*>(ext))
+	{
 		tag = "cylindrical coordinates";
-	else
-		tag = "unknown";
+		return EXT_SUPPORTED;
+	}
+	tag = "unknown";
 	return EXT_UNSUPPORTED;
 }
 
-Engine_GPU* Engine_GPU::New(const Operator_GPU* op)
+Engine_GPU* Engine_GPU::New(const Operator_Multithread* op, gpu_stream_t shared_stream, int shared_device)
 {
 	Engine_GPU* e = NULL;
 	try
 	{
-		// Reject an unsupported model before anything is allocated.
+		// Reject an unsupported model before anything is allocated (including
+		// inner cylindrical multigrid children).
 		std::vector<std::string> unsupported;
-		for (size_t n = 0; n < op->GetNumberOfExtentions(); ++n)
+		for (const Operator_Multithread* cur = op; cur != NULL;)
 		{
-			const Operator_Extension* ext = op->GetExtension(n);
-			std::string tag;
-			if (ClassifyExtension(ext, tag) == EXT_UNSUPPORTED)
-				unsupported.push_back(ext->GetExtensionName() + " (" + tag + ")");
+			for (size_t n = 0; n < cur->GetNumberOfExtentions(); ++n)
+			{
+				const Operator_Extension* ext = cur->GetExtension(n);
+				std::string tag;
+				if (ClassifyExtension(ext, tag) == EXT_UNSUPPORTED)
+					unsupported.push_back(ext->GetExtensionName() + " (" + tag + ")");
+			}
+			const Operator_CylinderMultiGrid* cmg = dynamic_cast<const Operator_CylinderMultiGrid*>(cur);
+			cur = cmg ? cmg->GetInnerOperator() : NULL;
 		}
 		if (!unsupported.empty())
 		{
@@ -168,8 +179,9 @@ Engine_GPU* Engine_GPU::New(const Operator_GPU* op)
 			return NULL;
 		}
 
-		gpu_status_clear();	// a failure of an earlier run in this process
-		e = new Engine_GPU(op);
+		if (shared_stream == NULL)
+			gpu_status_clear();	// a failure of an earlier run in this process
+		e = new Engine_GPU(op, shared_stream, shared_device);
 		std::string err;
 		if (!e->Setup(err))
 		{
@@ -191,10 +203,13 @@ Engine_GPU* Engine_GPU::New(const Operator_GPU* op)
 	return NULL;
 }
 
-Engine_GPU::Engine_GPU(const Operator_GPU* op) : Engine(op)
+Engine_GPU::Engine_GPU(const Operator_Multithread* op, gpu_stream_t shared_stream, int shared_device) : Engine(op)
 {
 	m_type = UNKNOWN;
-	m_Op_GPU = op;
+	m_Op_MT = op;
+	m_Op_CMG = dynamic_cast<const Operator_CylinderMultiGrid*>(op);
+	m_cmg_inner = NULL;
+	m_cmg = NULL;
 	// The processing runs on this thread and reads the fields in float and
 	// double as on the CPU engines, whose constructors set FTZ/DAZ here
 	// (Engine_sse); so must this one, or host results differ from theirs
@@ -205,8 +220,11 @@ Engine_GPU::Engine_GPU(const Operator_GPU* op) : Engine(op)
 	m_grid.nz = numLines[2];
 	m_grid.nzp = gpu_core_padded_nz(numLines[2]);
 	m_device = -1;
+	m_shared_device = shared_device;
 	m_stream = 0;
+	m_shared_stream = shared_stream;
 	m_stream_valid = false;
+	m_owns_stream = (shared_stream == NULL);
 	d_volt = NULL;
 	d_curr = NULL;
 	d_volt_alt = NULL;
@@ -304,9 +322,16 @@ void Engine_GPU::DestroyGraphs()
 
 void Engine_GPU::FreeDevice()
 {
+	if (m_cmg_inner)
+	{
+		delete m_cmg_inner;
+		m_cmg_inner = NULL;
+	}
 	if (m_device < 0)
 		return;
 	gpu_set_device(m_device);
+	gpu_cmg_destroy(m_cmg);
+	m_cmg = NULL;
 	DestroyGraphs();
 	gpu_free(m_d_ts);
 	m_d_ts = NULL;
@@ -368,7 +393,7 @@ void Engine_GPU::FreeDevice()
 		d_ctab[h] = NULL;
 	}
 	m_coeff = gpu_core_coeff();
-	if (m_stream_valid)
+	if (m_stream_valid && m_owns_stream)
 		gpu_stream_destroy(m_stream);
 	m_stream = 0;
 	m_stream_valid = false;
@@ -423,6 +448,8 @@ void Engine_GPU::InitExtensions()
 					m_ss_periods.push_back(gss->GetPeriodTS());
 				eng_ext = gss;
 			}
+			else if (Operator_Ext_Cylinder* cyl = dynamic_cast<Operator_Ext_Cylinder*>(op_ext))
+				eng_ext = new Engine_GPU_Ext_Cylinder(cyl);
 		}
 		if (eng_ext && m_fault_priority && !dynamic_cast<Engine_GPU_Ext_UPML*>(eng_ext))
 			eng_ext->SetPriority(m_fault_priority_value);
@@ -591,7 +618,7 @@ bool Engine_GPU::Setup(std::string& err)
 		err = "grid shape not supported by the GPU kernels (needs fewer than 65536 x-lines)";
 		return false;
 	}
-	if (!SetupDevice(err) || !UploadCoefficients(err) || !UploadExtensions(err) || !SetupMirror(err))
+	if (!SetupDevice(err) || !UploadCoefficients(err) || !UploadExtensions(err) || !SetupMirror(err) || !SetupCMG(err))
 		return false;
 
 	m_energy = gpu_energy_create(m_grid);
@@ -626,29 +653,44 @@ bool Engine_GPU::Setup(std::string& err)
 
 bool Engine_GPU::SetupDevice(std::string& err)
 {
-	std::string want = "auto";
-	try
-	{
-		const boost::program_options::variable_value& v = g_settings.getOption("gpu-device");
-		if (!v.empty())
-			want = v.as<std::string>();
-	}
-	catch (...)
-	{
-	}
-
-	std::vector<gpu_device_info> devs;
+	int dev = m_shared_device;
+	gpu_device_info info;
+	memset(&info, 0, sizeof(info));
 	bool fallback = false;
-	int dev = gpu_select_device(want, devs, err, &fallback);
-	if (dev < 0)
-		return false;
-	if (!gpu_set_device(dev))
+	if (m_shared_stream != NULL && dev >= 0)
 	{
-		err = std::string("cannot use GPU device: ") + gpu_status_message();
-		return false;
+		if (!gpu_device_query(dev, &info))
+		{
+			err = std::string("cannot query shared GPU device: ") + gpu_status_message();
+			return false;
+		}
+		m_device = dev;
 	}
-	m_device = dev;
-	const gpu_device_info& info = devs[dev];
+	else
+	{
+		std::string want = "auto";
+		try
+		{
+			const boost::program_options::variable_value& v = g_settings.getOption("gpu-device");
+			if (!v.empty())
+				want = v.as<std::string>();
+		}
+		catch (...)
+		{
+		}
+
+		std::vector<gpu_device_info> devs;
+		dev = gpu_select_device(want, devs, err, &fallback);
+		if (dev < 0)
+			return false;
+		if (!gpu_set_device(dev))
+		{
+			err = std::string("cannot use GPU device: ") + gpu_status_message();
+			return false;
+		}
+		m_device = dev;
+		info = devs[dev];
+	}
 	size_t free_b = 0, total_b = 0;
 	if (!gpu_mem_info(&free_b, &total_b))
 	{
@@ -656,10 +698,13 @@ bool Engine_GPU::SetupDevice(std::string& err)
 		return false;
 	}
 
-	cout << "Create FDTD engine (GPU: " << gpu_backend_info() << ", device " << dev << ": " << info.name
-		 << " " << info.arch << ", pci " << gpu_pci_addr(info) << ", " << gib(free_b) << " free)" << endl;
-	if (fallback)
-		cerr << "Engine_GPU: Warning: every GPU drives a display; using device 0 (choose one with --gpu-device)" << endl;
+	if (m_shared_stream == NULL)
+	{
+		cout << "Create FDTD engine (GPU: " << gpu_backend_info() << ", device " << dev << ": " << info.name
+			 << " " << info.arch << ", pci " << gpu_pci_addr(info) << ", " << gib(free_b) << " free)" << endl;
+		if (fallback)
+			cerr << "Engine_GPU: Warning: every GPU drives a display; using device 0 (choose one with --gpu-device)" << endl;
+	}
 
 	// The core kernels' launch shape follows this device's architecture
 	// (or OPENEMS_GPU_CORE_LAUNCH); resolve it again for this device.
@@ -675,7 +720,8 @@ bool Engine_GPU::SetupDevice(std::string& err)
 	{
 		auto t0 = std::chrono::steady_clock::now();
 		const size_t max_rows = m_coeff_mode == COEFF_AUTO ? CoeffMaxRows() : (size_t)0xffffffffu;
-		compress = m_Op_GPU->CompressCoefficients(m_ctab_rows, m_ctab_idx, m_grid.nzp, max_rows, m_coeff_distinct);
+		compress = Operator_GPU::CompressOperatorCoefficients(m_Op_MT, m_ctab_rows, m_ctab_idx, m_grid.nzp, max_rows,
+															  m_coeff_distinct);
 		compress_s = seconds_since(t0);
 		if (!compress && m_coeff_mode == COEFF_COMPRESSED)
 		{
@@ -1058,10 +1104,19 @@ bool Engine_GPU::SetupDevice(std::string& err)
 		return false;
 	}
 
-	if (!gpu_stream_create(&m_stream))
+	if (m_shared_stream != NULL)
 	{
-		err = std::string("cannot create a stream: ") + gpu_status_message();
-		return false;
+		m_stream = m_shared_stream;
+		m_owns_stream = false;
+	}
+	else
+	{
+		if (!gpu_stream_create(&m_stream))
+		{
+			err = std::string("cannot create a stream: ") + gpu_status_message();
+			return false;
+		}
+		m_owns_stream = true;
 	}
 	m_stream_valid = true;
 
@@ -1088,8 +1143,9 @@ bool Engine_GPU::SetupDevice(std::string& err)
 	// GPU execution and hipGraphLaunch adds per-node barrier overhead (~3-8%
 	// slower on gfx1100), so auto enables graphs on CUDA and keeps them opt-in
 	// (OPENEMS_GPU_GRAPH=on) on HIP.
-	const bool graph_on = (m_graph_mode == GRAPH_ON)
-						  || (m_graph_mode == GRAPH_AUTO && strcmp(gpu_backend_name(), "CUDA") == 0);
+	const bool graph_on = (m_Op_CMG == NULL && m_shared_stream == NULL)
+						  && ((m_graph_mode == GRAPH_ON)
+							  || (m_graph_mode == GRAPH_AUTO && strcmp(gpu_backend_name(), "CUDA") == 0));
 	m_graph_block = graph_on ? ComputeGraphBlock() : 0;
 	m_device_bytes = field_copies * array_bytes + coeff_bytes + sizeof(unsigned int);
 	return true;
@@ -1173,13 +1229,14 @@ bool Engine_GPU::UploadCoefficients(std::string& err)
 	}
 
 	bool ok = true;
-	unsigned int threads = m_Op_GPU->GetNumThreads();
+	unsigned int threads = Operator_GPU::GetOperatorNumThreads(m_Op_MT);
 	int t = 0;
 	for (int kind = 0; ok && kind < 4; ++kind)
 		for (unsigned int n = 0; ok && n < 3; ++n, ++t)
 		{
 			float* buf = stage[t % 2];
-			m_Op_GPU->FlattenCoefficients(n, (Operator_GPU::CoeffKind)kind, buf, m_grid.nzp, threads);
+			Operator_GPU::FlattenOperatorCoefficients(m_Op_MT, n, (Operator_GPU::CoeffKind)kind, buf, m_grid.nzp,
+													  threads);
 			// the upload of t-1 must be done before t-1's buffer is reused at t+1
 			ok = gpu_stream_sync(m_stream)
 				 && gpu_memcpy_h2d(d_coeff[kind] + n * comp, buf, comp_bytes, m_stream);
@@ -1510,8 +1567,162 @@ bool Engine_GPU::StepFused1(bool capturing)
 	return true;
 }
 
+bool Engine_GPU::SetupCMG(std::string& err)
+{
+	if (!m_Op_CMG)
+		return true;
+	const unsigned base_ny = numLines[1];
+	std::vector<float> w_v_2p[2], w_v_2pp[2], w_i_2p[2], w_i_2pp[2];
+	for (int d = 0; d < 2; ++d)
+	{
+		w_v_2p[d].resize(base_ny);
+		w_v_2pp[d].resize(base_ny);
+		w_i_2p[d].resize(base_ny);
+		w_i_2pp[d].resize(base_ny);
+		for (unsigned j = 0; j < base_ny; ++j)
+		{
+			w_v_2p[d][j] = m_Op_CMG->f4_interpol_v_2p[d][j].f[0];
+			w_v_2pp[d][j] = m_Op_CMG->f4_interpol_v_2pp[d][j].f[0];
+			w_i_2p[d][j] = m_Op_CMG->f4_interpol_i_2p[d][j].f[0];
+			w_i_2pp[d][j] = m_Op_CMG->f4_interpol_i_2pp[d][j].f[0];
+		}
+	}
+	m_cmg = gpu_cmg_create(base_ny,
+						   m_Op_CMG->m_interpol_pos_v_2p[0], w_v_2p[0].data(),
+						   m_Op_CMG->m_interpol_pos_v_2pp[0], w_v_2pp[0].data(),
+						   m_Op_CMG->m_interpol_pos_v_2p[1], w_v_2p[1].data(),
+						   m_Op_CMG->m_interpol_pos_v_2pp[1], w_v_2pp[1].data(),
+						   m_Op_CMG->m_interpol_pos_i_2p[0], w_i_2p[0].data(),
+						   m_Op_CMG->m_interpol_pos_i_2pp[0], w_i_2pp[0].data(),
+						   m_Op_CMG->m_interpol_pos_i_2p[1], w_i_2p[1].data(),
+						   m_Op_CMG->m_interpol_pos_i_2pp[1], w_i_2pp[1].data(),
+						   m_stream);
+	if (!m_cmg)
+	{
+		err = std::string("uploading cylindrical multigrid tables failed: ") + gpu_status_message();
+		return false;
+	}
+	m_device_bytes += gpu_cmg_device_bytes(m_cmg);
+
+	Operator_Cylinder* innerOp = m_Op_CMG->GetInnerOperator();
+	m_cmg_inner = Engine_GPU::New(innerOp, m_stream, m_device);
+	if (!m_cmg_inner)
+	{
+		err = "creating inner cylindrical multigrid GPU engine failed";
+		return false;
+	}
+	innerOp->SetEngine(m_cmg_inner);
+	if (g_settings.GetVerboseLevel() > 0)
+		cout << "GPU engine: cylindrical multigrid level " << m_Op_CMG->GetMultiGridLevel()
+			 << " coupled at split r=" << m_Op_CMG->GetSplitPos() << endl;
+	return true;
+}
+
+bool Engine_GPU::StepVoltHalf(bool capturing)
+{
+	(void)capturing;
+	DoPreVoltageUpdates();
+	if (!m_failed)
+		UpdateVoltages(0, numLines[0]);
+	if (!m_failed)
+	{
+		DoPostVoltageUpdates();
+		Apply2Voltages();
+	}
+	if (!m_failed && m_cmg_inner)
+	{
+		if (!m_cmg_inner->StepVoltHalf(capturing))
+			Fail("inner cylindrical multigrid voltage step failed");
+		else if (!gpu_cmg_sync_volt(m_grid, d_volt, m_cmg_inner->m_grid, m_cmg_inner->d_volt,
+									m_Op_CMG->GetSplitPos() - 1, m_stream))
+			Fail(std::string("cylindrical multigrid voltage sync: ") + gpu_status_message());
+	}
+	return !m_failed;
+}
+
+bool Engine_GPU::StepCurrHalf(bool capturing)
+{
+	(void)capturing;
+	DoPreCurrentUpdates();
+	if (!m_failed)
+		UpdateCurrents(0, numLines[0] - 1);
+	if (!m_failed)
+	{
+		DoPostCurrentUpdates();
+		Apply2Current();
+	}
+	if (!m_failed && m_cmg_inner)
+	{
+		if (!m_cmg_inner->StepCurrHalf(capturing))
+			Fail("inner cylindrical multigrid current step failed");
+		else if (!gpu_cmg_interp_curr(m_cmg, m_grid, d_curr, m_cmg_inner->m_grid, m_cmg_inner->d_curr,
+									  m_Op_CMG->GetSplitPos() - 2, m_Op_CMG->GetSplitPos() - 1, m_stream))
+			Fail(std::string("cylindrical multigrid current sync: ") + gpu_status_message());
+	}
+	return !m_failed;
+}
+
+void Engine_GPU::AdvanceTSRecursive(unsigned int delta)
+{
+	numTS += delta;
+	if (m_cmg_inner)
+		m_cmg_inner->AdvanceTSRecursive(delta);
+}
+
+void Engine_GPU::SyncCMGToBase()
+{
+	if (!m_cmg_inner || m_failed)
+		return;
+	m_cmg_inner->SyncCMGToBase();
+	if (m_cmg_inner->Failed())
+	{
+		Fail("inner cylindrical multigrid sync failed");
+		return;
+	}
+	const unsigned int sp = m_Op_CMG->GetSplitPos();
+	if (sp > 1 && !gpu_cmg_interp_volt(m_cmg, m_grid, d_volt, m_cmg_inner->m_grid, m_cmg_inner->d_volt, 0, sp - 1, m_stream))
+		Fail(std::string("cylindrical multigrid volt interpolation: ") + gpu_status_message());
+	if (!m_failed && sp > 2
+		&& !gpu_cmg_interp_curr(m_cmg, m_grid, d_curr, m_cmg_inner->m_grid, m_cmg_inner->d_curr, 0, sp - 2, m_stream))
+		Fail(std::string("cylindrical multigrid curr interpolation: ") + gpu_status_message());
+}
+
+bool Engine_GPU::UpdateFootprintRecursive()
+{
+	if (!UpdateFootprint())
+		return false;
+	if (m_cmg_inner && !m_cmg_inner->UpdateFootprintRecursive())
+		return false;
+	return true;
+}
+
+bool Engine_GPU::QueueMirrorRefreshRecursive()
+{
+	bool ok = QueueMirrorRefresh();
+	if (ok && m_cmg_inner)
+		ok = m_cmg_inner->QueueMirrorRefreshRecursive();
+	return ok;
+}
+
+void Engine_GPU::FinishMirrorRefreshRecursive()
+{
+	FinishMirrorRefresh();
+	if (m_cmg_inner)
+		m_cmg_inner->FinishMirrorRefreshRecursive();
+}
+
 bool Engine_GPU::StepSplit(bool capturing)
 {
+	if (m_cmg_inner)
+	{
+		if (!StepVoltHalf(capturing) || !StepCurrHalf(capturing))
+			return false;
+		if (capturing)
+			++m_graph_ts_offset;
+		else
+			AdvanceTSRecursive(1);
+		return true;
+	}
 	if (capturing)
 	{
 		DoPreVoltageUpdates();
@@ -1624,7 +1835,7 @@ bool Engine_GPU::IterateTS(unsigned int iterTS)
 	}
 	if (!m_failed && !gpu_set_device(m_device))
 		Fail(std::string("cannot use GPU device: ") + gpu_status_message());
-	if (!m_failed && !UpdateFootprint())
+	if (!m_failed && !UpdateFootprintRecursive())
 		Fail(std::string("uploading the mirror footprint failed: ") + gpu_status_message());
 
 	for (unsigned int n = 0; n < iterTS && !m_failed;)
@@ -1690,7 +1901,13 @@ bool Engine_GPU::ChunkEnd()
 {
 	if (m_failed)
 		return false;
-	bool queued = QueueMirrorRefresh();
+	if (m_cmg_inner)
+	{
+		SyncCMGToBase();
+		if (m_failed)
+			return false;
+	}
+	bool queued = QueueMirrorRefreshRecursive();
 	// Execution errors of the kernels surface here.
 	if (!gpu_stream_sync(m_stream))
 	{
@@ -1704,7 +1921,7 @@ bool Engine_GPU::ChunkEnd()
 			 + gpu_status_message());
 		return false;
 	}
-	FinishMirrorRefresh();
+	FinishMirrorRefreshRecursive();
 	return true;
 }
 
