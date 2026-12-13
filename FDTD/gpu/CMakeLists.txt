@@ -70,6 +70,7 @@ set(SOURCES
   ${CMAKE_CURRENT_SOURCE_DIR}/engine_gpu_ext_lumpedrlc.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/engine_gpu_ext_mur.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/engine_gpu_ext_dispersive.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/engine_gpu_ext_debye.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/processfields_fd_gpu.cpp
   PARENT_SCOPE
 )

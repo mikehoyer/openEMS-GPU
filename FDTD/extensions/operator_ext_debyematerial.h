@@ -59,6 +59,7 @@
 class Operator_Ext_DebyeMaterial : public Operator_Ext_Dispersive
 {
 	friend class Engine_Ext_DebyeMaterial;
+	friend class Engine_GPU_Ext_Debye;
 public:
 	Operator_Ext_DebyeMaterial(Operator* op);
 	virtual ~Operator_Ext_DebyeMaterial();

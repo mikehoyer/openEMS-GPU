@@ -21,6 +21,7 @@
 #include "engine_gpu_ext_lumpedrlc.h"
 #include "engine_gpu_ext_mur.h"
 #include "engine_gpu_ext_dispersive.h"
+#include "engine_gpu_ext_debye.h"
 #include "gpu_device_select.h"
 
 #include "FDTD/extensions/operator_extension.h"
@@ -106,20 +107,16 @@ Engine_GPU::ExtSupport Engine_GPU::ClassifyExtension(const Operator_Extension* e
 	}
 	if (const Operator_Ext_LorentzMaterial* lor = dynamic_cast<const Operator_Ext_LorentzMaterial*>(ext))
 	{
-		// Only the electric (voltage) ADE runs on the device; a material
-		// with a magnetic dispersion (mue_plasma) needs the current ADE.
-		if (Engine_GPU_Ext_Dispersive::HasCurrentADE(lor))
-		{
-			tag = "mu-dispersive Lorentz/Drude material: the magnetic (current) ADE";
-			return EXT_UNSUPPORTED;
-		}
 		tag = dynamic_cast<const Operator_Ext_ConductingSheet*>(ext) ? "conducting sheet" : "Lorentz/Drude";
+		return EXT_SUPPORTED;
+	}
+	if (dynamic_cast<const Operator_Ext_DebyeMaterial*>(ext))
+	{
+		tag = "Debye";
 		return EXT_SUPPORTED;
 	}
 	if (dynamic_cast<const Operator_Ext_TFSF*>(ext))
 		tag = "TFSF";
-	else if (dynamic_cast<const Operator_Ext_DebyeMaterial*>(ext))
-		tag = "Debye";
 	else if (dynamic_cast<const Operator_Ext_SteadyState*>(ext))
 		tag = "steady state";
 	else if (dynamic_cast<const Operator_Ext_Absorbing_BC*>(ext))
@@ -373,6 +370,8 @@ void Engine_GPU::InitExtensions()
 				eng_ext = new Engine_GPU_Ext_Mur(mur);
 			else if (Operator_Ext_LorentzMaterial* lor = dynamic_cast<Operator_Ext_LorentzMaterial*>(op_ext))
 				eng_ext = new Engine_GPU_Ext_Dispersive(lor);	// also the conducting sheet
+			else if (Operator_Ext_DebyeMaterial* deb = dynamic_cast<Operator_Ext_DebyeMaterial*>(op_ext))
+				eng_ext = new Engine_GPU_Ext_Debye(deb);
 		}
 		if (eng_ext && m_fault_priority && !dynamic_cast<Engine_GPU_Ext_UPML*>(eng_ext))
 			eng_ext->SetPriority(m_fault_priority_value);
@@ -778,10 +777,12 @@ bool Engine_GPU::SetupDevice(std::string& err)
 						bool can_f2 = true;
 						std::vector<Engine_GPU_Extension::VoltEdge> cedges;
 						std::vector<Engine_GPU_Extension::VoltEdge> vread_edges;
+						std::vector<Engine_GPU_Extension::VoltEdge> cread_edges;
 						for (size_t n = 0; can_f2 && n < m_Eng_exts.size(); ++n)
 						{
 							const Engine_GPU_Extension* ext = dynamic_cast<const Engine_GPU_Extension*>(m_Eng_exts[n]);
-							if (!ext || !ext->CollectCurrEdges(cedges) || !ext->CollectVoltReadEdges(vread_edges))
+							if (!ext || !ext->CollectCurrEdges(cedges) || !ext->CollectVoltReadEdges(vread_edges)
+								|| !ext->CollectCurrReadEdges(cread_edges))
 								can_f2 = false;
 						}
 						if (can_f2)
@@ -841,7 +842,9 @@ bool Engine_GPU::SetupDevice(std::string& err)
 							std::vector<unsigned long long> h2_keys = h1_keys;
 							std::vector<unsigned long long> hneed1_keys = h1_keys;
 							h2_keys.reserve(h1_keys.size() + v2_keys.size() * 4);
-							hneed1_keys.reserve(h1_keys.size() + v2_keys.size() * 4);
+							hneed1_keys.reserve(h1_keys.size() + cread_edges.size() + v2_keys.size() * 4);
+							for (size_t e = 0; e < cread_edges.size(); ++e)
+								hneed1_keys.push_back(pack_key(cread_edges[e].x, cread_edges[e].y, cread_edges[e].z));
 							for (size_t q = 0; q < v2_keys.size(); ++q)
 							{
 								const unsigned long long kk = v2_keys[q];
@@ -907,7 +910,8 @@ bool Engine_GPU::SetupDevice(std::string& err)
 									&& need_f + extra_f2 <= free_b - reserve)
 								{
 									m_fused2 = true;
-									m_has_ext2 = !edges.empty() || !cedges.empty();
+									m_has_ext2 = !edges.empty() || !cedges.empty() || !vread_edges.empty()
+												 || !cread_edges.empty();
 									upml_need += extra_curr_flux;
 									auto unpack = [&](const std::vector<unsigned long long>& src, DirtyHostList& dst) {
 										dst.ci.resize(src.size());
@@ -1212,7 +1216,11 @@ bool Engine_GPU::IterateTS(unsigned int iterTS)
 				// 2-step temporally blocked fused E+H pair (ts, ts+1) with exact
 				// causal light-cone replay for extensions.
 				if (m_has_ext2)
+				{
 					DoPreVoltageUpdates();
+					if (!m_failed)
+						DoPreCurrentUpdates();
+				}
 				if (!m_failed)
 				{
 					if (!gpu_core_step_fused2(m_grid, d_volt, d_volt_alt, d_curr, d_curr_alt, m_coeff, m_stream,
@@ -1233,12 +1241,17 @@ bool Engine_GPU::IterateTS(unsigned int iterTS)
 						&& !gpu_core_patch_curr(m_grid, m_hneed1, d_curr, d_curr, d_volt, m_coeff, m_stream, NULL, 0))
 						Fail(std::string("fused2 H1 patch: ") + gpu_status_message());
 					if (!m_failed)
+					{
+						DoPostCurrentUpdates();
 						Apply2Current();
+					}
 					// Replay step ts+1 onto d_volt_alt[V_2] and d_curr_alt[H_2]
 					if (!m_failed)
 					{
 						++numTS;
 						DoPreVoltageUpdates();
+						if (!m_failed)
+							DoPreCurrentUpdates();
 					}
 					if (!m_failed && m_v2
 						&& !gpu_core_patch_volt(m_grid, m_v2, d_volt, d_volt_alt, d_curr, m_coeff, m_stream))
@@ -1255,6 +1268,7 @@ bool Engine_GPU::IterateTS(unsigned int iterTS)
 					if (!m_failed)
 					{
 						std::swap(d_curr, d_curr_alt);
+						DoPostCurrentUpdates();
 						Apply2Current();
 					}
 					if (!m_failed)
@@ -1288,6 +1302,8 @@ bool Engine_GPU::IterateTS(unsigned int iterTS)
 			}
 
 			DoPreVoltageUpdates();
+			if (!m_failed)
+				DoPreCurrentUpdates();
 			if (!m_failed && (long long)numTS == m_fault_ts)
 			{
 				gpu_inject_fault(m_stream);
@@ -1324,7 +1340,10 @@ bool Engine_GPU::IterateTS(unsigned int iterTS)
 				}
 			}
 			if (!m_failed)
+			{
+				DoPostCurrentUpdates();
 				Apply2Current();
+			}
 			if (m_failed)
 				numTS = ts;
 			else

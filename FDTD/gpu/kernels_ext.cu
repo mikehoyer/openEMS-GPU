@@ -252,6 +252,73 @@ k_disp_apply(unsigned targets, const unsigned long long* __restrict__ target, co
 	volt[idx] = v;
 }
 
+const unsigned DEBYE_BLOCK = 128;
+
+// Engine_Ext_DebyeMaterial::DoPreVoltageUpdatesImpl, one thread per unique edge:
+//   pre = 0;
+//   for o in [0, poles):
+//     W = relax[o]*pole[o] + drive[o]*volt;
+//     pre += W - pole[o];
+//     pole[o] = W;
+//   pre_buf[e] = pre;
+__global__ void __launch_bounds__(DEBYE_BLOCK)
+k_debye_pre(unsigned count, unsigned poles, const unsigned long long* __restrict__ target,
+			const float* __restrict__ relax, const float* __restrict__ drive,
+			float* __restrict__ pole, float* __restrict__ pre_buf, const float* __restrict__ volt)
+{
+	const unsigned e = blockIdx.x * DEBYE_BLOCK + threadIdx.x;
+	if (e >= count)
+		return;
+	const float v = volt[target[e]];
+	float pre = 0.0f;
+	for (unsigned o = 0; o < poles; ++o)
+	{
+		const size_t idx = (size_t)o * count + e;
+		const float p_old = pole[idx];
+		const float w = relax[idx] * p_old + drive[idx] * v;
+		pre += w - p_old;
+		pole[idx] = w;
+	}
+	pre_buf[e] = pre;
+}
+
+// Engine_Ext_DebyeMaterial::DoPostVoltageUpdatesImpl:
+//   v_raw = volt[target];
+//   v = (v_raw - pre) * solve;
+//   ade = v_raw - v;
+//   for o: pole[o] += drive[o] * v;
+__global__ void __launch_bounds__(DEBYE_BLOCK)
+k_debye_post(unsigned count, unsigned poles, const unsigned long long* __restrict__ target,
+			 const float* __restrict__ solve, const float* __restrict__ drive,
+			 float* __restrict__ pole, const float* __restrict__ pre_buf, float* __restrict__ ade,
+			 const float* __restrict__ volt)
+{
+	const unsigned e = blockIdx.x * DEBYE_BLOCK + threadIdx.x;
+	if (e >= count)
+		return;
+	const float v_raw = volt[target[e]];
+	const float v = (v_raw - pre_buf[e]) * solve[e];
+	ade[e] = v_raw - v;
+	for (unsigned o = 0; o < poles; ++o)
+	{
+		const size_t idx = (size_t)o * count + e;
+		pole[idx] += drive[idx] * v;
+	}
+}
+
+// Engine_Ext_Dispersive::Apply2VoltagesImpl for Debye (order 0):
+//   volt[target] = volt[target] - ade[e];
+__global__ void __launch_bounds__(DEBYE_BLOCK)
+k_debye_apply(unsigned count, const unsigned long long* __restrict__ target,
+			  const float* __restrict__ ade, float* __restrict__ volt)
+{
+	const unsigned e = blockIdx.x * DEBYE_BLOCK + threadIdx.x;
+	if (e >= count)
+		return;
+	const unsigned long long idx = target[e];
+	volt[idx] = volt[idx] - ade[e];
+}
+
 __global__ void k_noop()
 {
 }
@@ -899,6 +966,152 @@ bool gpu_disp_download_state(const gpu_disp* d, float* a, float* l, gpu_stream_t
 			l[e] = with_lor ? h[n + g] : 0.0f;
 	}
 	return true;
+}
+
+struct gpu_debye
+{
+	unsigned count;
+	unsigned poles;
+	size_t bytes;
+	unsigned long long* d_target;	// [count]
+	float* d_solve;					// [count]
+	float* d_relax;					// [poles * count]
+	float* d_drive;					// [poles * count]
+	float* d_pole;					// [poles * count]
+	float* d_pre;					// [count]
+	float* d_ade;					// [count]
+};
+
+size_t gpu_debye_bytes_needed(unsigned count, unsigned poles)
+{
+	if (count == 0 || poles == 0)
+		return 0;
+	const size_t pc = (size_t)poles * count;
+	return (size_t)count * sizeof(unsigned long long) + ((size_t)3 * count + 3 * pc) * sizeof(float);
+}
+
+void gpu_debye_destroy(gpu_debye* d)
+{
+	if (!d)
+		return;
+	gpu_free(d->d_target);
+	gpu_free(d->d_solve);
+	gpu_free(d->d_relax);
+	gpu_free(d->d_drive);
+	gpu_free(d->d_pole);
+	gpu_free(d->d_pre);
+	gpu_free(d->d_ade);
+	delete d;
+}
+
+gpu_debye* gpu_debye_create(unsigned count, unsigned poles, const unsigned long long* target, const float* solve,
+							const float* relax, const float* drive, gpu_stream_t stream)
+{
+	if (count > 0 && (poles == 0 || !target || !solve || !relax || !drive))
+	{
+		GPU_CHECK(gpuErrorInvalidValue);
+		return NULL;
+	}
+	gpu_debye* d = new (std::nothrow) gpu_debye();
+	if (!d)
+	{
+		GPU_CHECK(gpuErrorInvalidValue);
+		return NULL;
+	}
+	d->count = count;
+	d->poles = poles;
+	if (count == 0)
+		return d;
+
+	const size_t pc = (size_t)poles * count;
+	const size_t b_target = (size_t)count * sizeof(unsigned long long);
+	const size_t b_edge = (size_t)count * sizeof(float);
+	const size_t b_pole = pc * sizeof(float);
+	bool ok = gpu_malloc((void**)&d->d_target, b_target) && gpu_malloc((void**)&d->d_solve, b_edge)
+			  && gpu_malloc((void**)&d->d_relax, b_pole) && gpu_malloc((void**)&d->d_drive, b_pole)
+			  && gpu_malloc((void**)&d->d_pole, b_pole) && gpu_malloc((void**)&d->d_pre, b_edge)
+			  && gpu_malloc((void**)&d->d_ade, b_edge);
+	ok = ok && gpu_memcpy_h2d(d->d_target, target, b_target, stream)
+		 && gpu_memcpy_h2d(d->d_solve, solve, b_edge, stream)
+		 && gpu_memcpy_h2d(d->d_relax, relax, b_pole, stream)
+		 && gpu_memcpy_h2d(d->d_drive, drive, b_pole, stream)
+		 && gpu_memset(d->d_pole, 0, b_pole, stream)
+		 && gpu_memset(d->d_pre, 0, b_edge, stream)
+		 && gpu_memset(d->d_ade, 0, b_edge, stream)
+		 && gpu_stream_sync(stream);
+	if (!ok)
+	{
+		gpu_debye_destroy(d);
+		return NULL;
+	}
+	d->bytes = b_target + 3 * b_edge + 3 * b_pole;
+	return d;
+}
+
+unsigned gpu_debye_count(const gpu_debye* d)
+{
+	return d ? d->count : 0;
+}
+
+unsigned gpu_debye_poles(const gpu_debye* d)
+{
+	return d ? d->poles : 0;
+}
+
+size_t gpu_debye_device_bytes(const gpu_debye* d)
+{
+	return d ? d->bytes : 0;
+}
+
+bool gpu_debye_pre(const gpu_debye* d, const float* volt, gpu_stream_t stream)
+{
+	if (!d || !volt)
+		return GPU_CHECK(gpuErrorInvalidValue);
+	if (d->count == 0)
+		return true;
+	const unsigned blocks = (d->count + DEBYE_BLOCK - 1) / DEBYE_BLOCK;
+	k_debye_pre<<<blocks, DEBYE_BLOCK, 0, to_stream(stream)>>>(
+		d->count, d->poles, d->d_target, d->d_relax, d->d_drive, d->d_pole, d->d_pre, volt);
+	return GPU_CHECK_LAUNCH();
+}
+
+bool gpu_debye_post(const gpu_debye* d, const float* volt, gpu_stream_t stream)
+{
+	if (!d || !volt)
+		return GPU_CHECK(gpuErrorInvalidValue);
+	if (d->count == 0)
+		return true;
+	const unsigned blocks = (d->count + DEBYE_BLOCK - 1) / DEBYE_BLOCK;
+	k_debye_post<<<blocks, DEBYE_BLOCK, 0, to_stream(stream)>>>(
+		d->count, d->poles, d->d_target, d->d_solve, d->d_drive, d->d_pole, d->d_pre, d->d_ade, volt);
+	return GPU_CHECK_LAUNCH();
+}
+
+bool gpu_debye_apply(const gpu_debye* d, float* volt, gpu_stream_t stream)
+{
+	if (!d || !volt)
+		return GPU_CHECK(gpuErrorInvalidValue);
+	if (d->count == 0)
+		return true;
+	const unsigned blocks = (d->count + DEBYE_BLOCK - 1) / DEBYE_BLOCK;
+	k_debye_apply<<<blocks, DEBYE_BLOCK, 0, to_stream(stream)>>>(d->count, d->d_target, d->d_ade, volt);
+	return GPU_CHECK_LAUNCH();
+}
+
+bool gpu_debye_download_state(const gpu_debye* d, float* pole, float* pre, float* ade, gpu_stream_t stream)
+{
+	if (!d)
+		return GPU_CHECK(gpuErrorInvalidValue);
+	if (d->count == 0)
+		return true;
+	bool ok = true;
+	if (pole)
+		ok = ok && gpu_memcpy_d2h(pole, d->d_pole, (size_t)d->poles * d->count * sizeof(float), stream);
+	if (pre)
+		ok = ok && gpu_memcpy_d2h(pre, d->d_pre, (size_t)d->count * sizeof(float), stream);
+	if (ade)
+		ok = ok && gpu_memcpy_d2h(ade, d->d_ade, (size_t)d->count * sizeof(float), stream);
+	return ok && gpu_stream_sync(stream);
 }
 
 bool gpu_inject_fault(gpu_stream_t stream)

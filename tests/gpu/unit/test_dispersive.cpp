@@ -458,6 +458,130 @@ static void run_no_pole(unsigned steps, uint64_t seed, bool ftz)
 	gpu_stream_destroy(s);
 }
 
+static void run_debye(unsigned steps, uint64_t seed, bool ftz)
+{
+	Rng r(seed ^ 0x4445425945ULL);
+	gpu_core_grid g = {11, 13, 17, gpu_core_padded_nz(17)};
+	const unsigned poles = 3;
+	const unsigned cells = 120;
+	std::vector<unsigned> px(cells), py(cells), pz(cells);
+	std::vector<unsigned char> used((size_t)g.nx * g.ny * g.nz, 0);
+	for (unsigned i = 0; i < cells; ++i)
+	{
+		unsigned x, y, z;
+		do
+		{
+			x = r.below(g.nx);
+			y = r.below(g.ny);
+			z = r.below(g.nz);
+		} while (used[(x * g.ny + y) * g.nz + z]);
+		used[(x * g.ny + y) * g.nz + z] = 1;
+		px[i] = x;
+		py[i] = y;
+		pz[i] = z;
+	}
+	const unsigned count = 3 * cells;
+	std::vector<unsigned long long> target(count);
+	std::vector<float> solve(count), relax((size_t)poles * count), drive((size_t)poles * count);
+	for (unsigned n = 0; n < 3; ++n)
+		for (unsigned i = 0; i < cells; ++i)
+		{
+			const unsigned e = n * cells + i;
+			target[e] = gpu_core_index(g, n, px[i], py[i], pz[i]);
+			float ssum = 0.0f;
+			for (unsigned o = 0; o < poles; ++o)
+			{
+				const float rel = (float)(-0.5 + 1.45 * r.uniform());
+				const float drv = (float)(0.05 + 0.8 * r.uniform());
+				relax[(size_t)o * count + e] = rel;
+				drive[(size_t)o * count + e] = drv;
+				ssum += drv;
+			}
+			solve[e] = 1.0f / (1.0f + ssum);
+		}
+	gpu_stream_t s = 0;
+	CHECK(gpu_stream_create(&s), "debye: stream create");
+	gpu_debye* dev = gpu_debye_create(count, poles, target.data(), solve.data(), relax.data(), drive.data(), s);
+	CHECK(dev != NULL && gpu_debye_count(dev) == count && gpu_debye_poles(dev) == poles, "debye: upload");
+	if (!dev)
+	{
+		gpu_stream_destroy(s);
+		return;
+	}
+	const size_t bytes = gpu_core_array_size(g) * sizeof(float);
+	float* d_volt = NULL;
+	CHECK(gpu_malloc((void**)&d_volt, bytes), "debye: volt alloc");
+	std::vector<float> volt(gpu_core_array_size(g), std::numeric_limits<float>::quiet_NaN());
+	for (unsigned n = 0; n < 3; ++n)
+		for (unsigned i = 0; i < g.nx; ++i)
+			for (unsigned j = 0; j < g.ny; ++j)
+				for (unsigned k = 0; k < g.nz; ++k)
+					volt[gpu_core_index(g, n, i, j, k)] = rand_value(r, 1.0);
+	std::vector<float> ref_v = volt, dev_v(volt.size());
+	std::vector<float> ref_pole((size_t)poles * count, 0.0f), ref_pre(count, 0.0f), ref_ade(count, 0.0f);
+	std::vector<float> dev_pole((size_t)poles * count), dev_pre(count), dev_ade(count);
+	unsigned bad = 0;
+	bool ok = true;
+	for (unsigned ts = 0; ok && ts < steps; ++ts)
+	{
+		volt = ref_v;
+		stir_field(volt, g, r);
+		std::vector<float> core = volt;
+		stir_field(core, g, r);
+		ok = gpu_memcpy_h2d(d_volt, volt.data(), bytes, s) && gpu_debye_pre(dev, d_volt, s)
+			 && gpu_memcpy_h2d(d_volt, core.data(), bytes, s) && gpu_debye_post(dev, d_volt, s)
+			 && gpu_debye_apply(dev, d_volt, s) && gpu_memcpy_d2h(dev_v.data(), d_volt, bytes, s)
+			 && gpu_stream_sync(s) && gpu_debye_download_state(dev, dev_pole.data(), dev_pre.data(), dev_ade.data(), s);
+		unsigned saved = ref_get_mxcsr();
+		ref_set_denormal_mode(ftz);
+		for (unsigned e = 0; e < count; ++e)
+		{
+			float v = volt[target[e]], pre = 0.0f;
+			for (unsigned o = 0; o < poles; ++o)
+			{
+				const size_t idx = (size_t)o * count + e;
+				float w = relax[idx] * ref_pole[idx] + drive[idx] * v;
+				pre += w - ref_pole[idx];
+				ref_pole[idx] = w;
+			}
+			ref_pre[e] = pre;
+		}
+		ref_v = core;
+		for (unsigned e = 0; e < count; ++e)
+		{
+			float v_raw = ref_v[target[e]];
+			float v = (v_raw - ref_pre[e]) * solve[e];
+			ref_ade[e] = v_raw - v;
+			for (unsigned o = 0; o < poles; ++o)
+			{
+				const size_t idx = (size_t)o * count + e;
+				ref_pole[idx] += drive[idx] * v;
+			}
+		}
+		for (unsigned e = 0; e < count; ++e)
+			ref_v[target[e]] = ref_v[target[e]] - ref_ade[e];
+#ifdef REF_HAVE_MXCSR
+		_mm_setcsr(saved);
+#else
+		(void)saved;
+#endif
+		bool same = !memcmp(ref_v.data(), dev_v.data(), bytes)
+					&& !memcmp(ref_pole.data(), dev_pole.data(), ref_pole.size() * sizeof(float))
+					&& !memcmp(ref_pre.data(), dev_pre.data(), ref_pre.size() * sizeof(float))
+					&& !memcmp(ref_ade.data(), dev_ade.data(), ref_ade.size() * sizeof(float));
+		if (!same && !bad)
+			bad = ts + 1;
+	}
+	CHECK(ok, "debye: kernels or read-back");
+	if (ok)
+		printf("  Debye (%u poles, %u cells): %s at all %u timesteps\n", poles, cells,
+			   bad ? "DIFFERENT" : "bitwise IDENTICAL", steps);
+	CHECK(!bad, "debye: GPU differs from the reference from timestep %u on", bad - 1);
+	gpu_debye_destroy(dev);
+	gpu_free(d_volt);
+	gpu_stream_destroy(s);
+}
+
 int main(int argc, char* argv[])
 {
 	std::string want = "auto";
@@ -490,6 +614,7 @@ int main(int argc, char* argv[])
 
 	run(steps, seed, ftz);
 	run_no_pole(steps < 100 ? steps : 100, seed, ftz);
+	run_debye(steps < 100 ? steps : 100, seed, ftz);
 
 	// An empty list is fine; inconsistent arguments and NULL objects are not.
 	gpu_disp* empty = gpu_disp_create(0, NULL, NULL, NULL, NULL, NULL, 0);

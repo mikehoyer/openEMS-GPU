@@ -58,9 +58,13 @@ public:
 	//! DoPreVoltageUpdates() or DoPostVoltageUpdates() beyond CollectVoltEdges().
 	//! Default: none.
 	virtual bool CollectVoltReadEdges(std::vector<VoltEdge>& out) const {(void)out; return true;}
-	//! Append every current edge (dir, x, y, z) that Apply2Current() may
-	//! modify. Default: none.
+	//! Append every current edge (dir, x, y, z) that DoPostCurrentUpdates() or
+	//! Apply2Current() may modify. Default: none.
 	virtual bool CollectCurrEdges(std::vector<VoltEdge>& out) const {(void)out; return true;}
+	//! Append any extra current cells (dir ignored) read by
+	//! DoPreCurrentUpdates() or DoPostCurrentUpdates() beyond CollectCurrEdges().
+	//! Default: none.
+	virtual bool CollectCurrReadEdges(std::vector<VoltEdge>& out) const {(void)out; return true;}
 
 protected:
 	Engine_GPU_Extension(Operator_Extension* op_ext) : Engine_Extension(op_ext), m_Eng_GPU(NULL) {}

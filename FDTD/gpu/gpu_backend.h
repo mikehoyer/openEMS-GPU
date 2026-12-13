@@ -498,6 +498,34 @@ bool gpu_disp_apply(const gpu_disp* d, float* volt, gpu_stream_t stream);
 // Synchronous.
 bool gpu_disp_download_state(const gpu_disp* d, float* a, float* l, gpu_stream_t stream);
 
+// ---- Debye dispersive material (kernels_ext.cu) --------------------------
+//
+// Device side of Engine_Ext_DebyeMaterial (engine_ext_debyematerial.cpp) and
+// Engine_Ext_Dispersive::Apply2Voltages for an n-pole Debye material. Each
+// edge e < count has a unique target index in volt, a solve factor, and
+// poles >= 1 pole coefficients relax[o*count+e], drive[o*count+e] and state
+// pole[o*count+e] (zero-initialised):
+//   pre:   pre = 0; for o: W = relax*pole + drive*V; pre += W - pole; pole = W
+//   post:  v = (V - pre) * solve; ade = V - v; for o: pole += drive*v
+//   apply: V = V - ade
+struct gpu_debye;	// opaque: coefficients and state on the device
+
+size_t gpu_debye_bytes_needed(unsigned count, unsigned poles);
+// target[e]: unique gpu_core_index into volt; solve[count];
+// relax[poles*count] and drive[poles*count] in pole-major order [o*count+e].
+// Uploads synchronously on stream, state zeroed; NULL on failure.
+gpu_debye* gpu_debye_create(unsigned count, unsigned poles, const unsigned long long* target, const float* solve,
+							const float* relax, const float* drive, gpu_stream_t stream);
+void gpu_debye_destroy(gpu_debye* d);
+unsigned gpu_debye_count(const gpu_debye* d);
+unsigned gpu_debye_poles(const gpu_debye* d);
+size_t gpu_debye_device_bytes(const gpu_debye* d);
+bool gpu_debye_pre(const gpu_debye* d, const float* volt, gpu_stream_t stream);
+bool gpu_debye_post(const gpu_debye* d, const float* volt, gpu_stream_t stream);
+bool gpu_debye_apply(const gpu_debye* d, float* volt, gpu_stream_t stream);
+// Copies pole[poles*count], pre[count], ade[count] (any may be NULL). For tests.
+bool gpu_debye_download_state(const gpu_debye* d, float* pole, float* pre, float* ade, gpu_stream_t stream);
+
 // ---- Energy for the end criteria (kernels_reduce.cu) ---------------------
 //
 // E = sum of volt^2 and H = sum of curr^2 over n < 3, i < nx-1, j < ny-1,
