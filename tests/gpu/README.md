@@ -256,31 +256,34 @@ memory: `bench_box` 12 M holds 392 MiB (split) instead of 907 MiB.
 form; both are bitwise identical to the CPU engines (`compare.py --cmp-env
 OPENEMS_GPU_COEFF=...`).
 
-**Fused 2.5D X-marching E+H stepping (`OPENEMS_GPU_FUSED`).** Split
-`UpdateVoltages` + `UpdateCurrents` moves at least 76 B/cell-step with 16-bit
-compressed indices (`volt` and `curr` are each read and written in separate
-passes). Fused stepping (`gpu_core_step_fused`, 64x4 blocks marching `PX = 3`
-x-planes per block) holds the updated `V^{n+1}` in registers and
-double-buffered shared memory and immediately computes `I^{n+1}` for plane
-`i - 1`, cutting core global memory traffic to 52 B/cell-step. UPML z-slabs
-are handled directly in-place inside `k_step_fused_box_z` (keeping `z` rows
-contiguous without partial-cache-line RFO), with a 4-box `(x, y)` shell for
-x/y UPML slabs. After `Apply2Voltages()` runs on extensions (excitation,
-lumped RLC, Mur ABC, dispersive ADE), a sparse patch-up kernel
-(`gpu_core_patch_curr`) recomputes only the adjacent dirty H-cells from the
-untouched previous `curr` buffer, keeping every output bitwise identical to
-split stepping. `OPENEMS_GPU_FUSED=auto|on|off` (default `auto`) controls it:
-`auto` enables fused stepping when coefficient tables fit cache (`<= 512 K`
-rows per half step), dirty H-cells are `<= 10 %` of the grid, and VRAM leaves
-at least 512 MiB of headroom beyond `VRAMReserve()`. `bench_core --fused`
-benchmarks the fused step directly (up to 14.5 Gcell/s no-PML and 9.9 Gcell/s
-with PML_8 on an RX 7900 XTX). Both `test_core` and `test_upml` verify
-`gpu_core_step_fused` and `gpu_core_patch_curr` bit for bit against `ref_fdtd.h`.
+**Fused 2.5D X-marching E+H stepping and 2-step temporal blocking (`OPENEMS_GPU_FUSED`).**
+Split `UpdateVoltages` + `UpdateCurrents` moves at least 76 B/cell-step with
+16-bit compressed indices (`volt` and `curr` are each read and written in
+separate passes). Fused 1-step (`gpu_core_step_fused`) and 2-step temporally
+blocked (`gpu_core_step_fused2`, marching `PX = 12` x-planes per block and
+advancing two full E+H steps per VRAM sweep) hold intermediate `V^{n+1}`,
+`I^{n+1}`, and `V^{n+2}` in registers and shared memory, handling UPML z-slabs
+in-place inside `k_step_fused2_box_z` and the `(x, y)` UPML shell in
+`k_step_fused2_shell` (overlapped on an auxiliary stream on planar/short-z
+grids `nz <= 128`, controllable via `OPENEMS_GPU_SHELL_OVERLAP=auto|0|1`).
+Exact causal light-cone replay (`gpu_core_patch_volt` / `gpu_core_patch_curr`)
+recomputes cells affected by extensions so every output is bitwise identical to
+split stepping. `OPENEMS_GPU_FUSED=auto|on|1|off` (default `auto`) controls it:
+`auto` enables fused stepping (upgrading to 2-step when eligible) when the
+split working set exceeds the device's last-level cache (`llc_bytes`, including
+RDNA2/3/4 Infinity Cache), coefficient tables fit cache (`<= 512 K` rows per
+half step), dirty cells are `<= 10 %` of the grid, and VRAM leaves at least
+512 MiB of headroom beyond `VRAMReserve()`. `OPENEMS_GPU_GRAPH=auto|on|off`
+controls HIP/CUDA Graph capture of periodic FDTD step blocks (`auto` enables
+graphs on CUDA and leaves direct AQL launches default on HIP). Both `test_core`
+and `test_upml` verify fused1/fused2 and patch kernels bit for bit against
+`ref_fdtd.h`.
 
 **What is left: the UPML.** Both core and UPML coefficient tables use 16-bit
 row indices when `<= 65536` distinct rows exist. With PML_8 around 12 M cells
-(22 % slab cells), the split core runs at ~8.4 Gcell/s and fused E+H reaches
-~9.9 Gcell/s (`bench_core --pml 8 --table 4571 --fused`).
+(22 % slab cells), the split core runs at ~8.4 Gcell/s, 1-step fused reaches
+~9.9 Gcell/s, and 2-step temporally blocked fused reaches **12.7–14.4 Gcell/s**
+on one RX 7900 XTX (and **21.3 Gcell/s** across 2× RX 7900 XTX at 48 M cells).
 
 **Launch shape per architecture.** `gpu_core_launch` (blocks of BX x BY
 threads, k fastest, used by split kernels and fused UPML shells) and the table
@@ -313,16 +316,17 @@ which is where 16x4 gains; elsewhere the shapes are within 1-2 %.
 ## The engine inside openEMS
 
 `--engine=gpu` (Python: `Run(..., engine='gpu')`) selects the GPU engine;
-`--gpu-device` (Python: `gpu_device=`) picks the card by index, `pci:BB[:DD]`
-or `auto` (the default: the first card that drives no display). `OPENEMS_ENGINE`
-and `OPENEMS_GPU_DEVICE` replace the defaults of both (`OPENEMS_ENGINE=gpu
-python3 script.py`); an unknown `OPENEMS_ENGINE` value is an error, and a
-model refused under it ends a Python script with the setup code. A build
-without `ENABLE_GPU` rejects `engine='gpu'` with a ValueError (the CLI exits
-with code 2). A model the GPU engine cannot run (TFSF, Debye, steady state,
-cylindrical coordinates, local absorbing sheets), a device that cannot be
-used or too little free VRAM make `SetupFDTD` return 4 with a one-line
-reason; there is no silent CPU fallback. The run log then shows
+`--gpu-device` (Python: `gpu_device=`) picks the card by index, `pci:BB[:DD]`,
+`auto` (the default: the first card that drives no display), a comma-separated
+device list (e.g. `0,1`) for opt-in multi-GPU Cartesian x-slab domain
+decomposition, or `all`. `OPENEMS_ENGINE` and `OPENEMS_GPU_DEVICE` replace the
+defaults of both (`OPENEMS_ENGINE=gpu python3 script.py`); an unknown
+`OPENEMS_ENGINE` value is an error, and a model refused under it ends a Python
+script with the setup code. A build without `ENABLE_GPU` rejects `engine='gpu'`
+with a ValueError (the CLI exits with code 2). Any unsupported extension,
+multi-GPU on a cylindrical mesh, a device that cannot be used, or too little
+free VRAM makes `SetupFDTD` return 4 with a one-line reason; there is no silent
+CPU fallback. The run log then shows
 `Create FDTD engine (GPU: <runtime>, device N: <name> <arch>, pci ..., X GiB free)`.
 
 `IterateTS` runs upstream's `Engine::IterateTS` one step at a time: the
@@ -439,19 +443,21 @@ on the host), rounds it to float and keeps it in one of 8 slots; when the
 slots are full, a second kernel adds them to the `complex<float>`
 accumulators one sample after the other with phasors computed on the host
 with `ProcessFieldsFD`'s own expression. The result is the CPU's bit for bit,
-and the accumulators are read and written once per 8 samples. `PostProcess`
-copies them into `m_FD_Fields` and writes them with the unchanged
-`DumpFDData` (HDF5 or VTK). Everything else takes the host path, plain
-`ProcessFieldsFD` on the mirror: J, rot(H), D and B dumps, a sub-sampled box
-or one with an optimal resolution, `OPENEMS_GPU_FD=host` (the default is
-`device`; anything else makes `SetupFDTD` return 4), and a dump whose device
-buffers do not fit in the free VRAM minus 256 MB (a warning on stderr;
-`OPENEMS_GPU_FAULT=fd-vram` makes every dump see no free memory). At
+and the accumulators are read and written once per 8 samples. `PostProcess` copies them into `m_FD_Fields` and writes them with the unchanged
+`DumpFDData` (HDF5 or VTK). All six Cartesian FD dump types — E, H, J, D, B,
+and rot(H) — accumulate on the device (packing a 1-cell-halo material sub-box
+for J/D/B and primal node widths for rot(H)). Everything else takes the host
+path, plain `ProcessFieldsFD` on the mirror: cylindrical meshes, multi-GPU
+runs, a sub-sampled box or one with an optimal resolution, `OPENEMS_GPU_FD=host`
+(the default is `device`; anything else makes `SetupFDTD` return 4), and a dump
+whose device buffers do not fit in the free VRAM minus 256 MB (a warning on
+stderr; `OPENEMS_GPU_FAULT=fd-vram` makes every dump see no free memory). At
 `--verbose=1` each dump logs its path and, at the end, its cost:
 
 ```
 GPU engine: FD dump 'nf2ff_E_0': device accumulation, E-Field Node, 3 x 1 x 233 x 173 values, 101 frequencies, 96.9 MiB
-GPU engine: FD dump 'Jf_node': host accumulation through the mirror (a J-Field dump)
+GPU engine: FD dump 'Jf_node': device accumulation, J-Field Node, 3 x 17 x 15 x 19 values, 3 frequencies, 0.2 MiB
+GPU engine: FD dump 'Ef_subsampled': host accumulation through the mirror (a sub-sampled box)
 GPU engine: FD dump 'nf2ff_E_1': 81 samples, device 4.7169 ms (0.0582 ms per sample), host 2.9517 ms (0.0364 ms per sample), read back in 41.5013 ms
 ```
 

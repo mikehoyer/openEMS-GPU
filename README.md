@@ -112,11 +112,12 @@ python3 -c "import openEMS; print(openEMS.__version__)"
 
 ### GPU engine (optional)
 
-The GPU engine (`FDTD/gpu/`) runs the time loop on one AMD (HIP) or NVIDIA
-(CUDA) GPU. It reuses the CPU operator, so a run gives the same numbers as the
-multi-threaded engine, bit for bit, on every model it accepts. It needs CMake
-≥ 3.21 and ROCm or the CUDA toolkit; nothing changes when it is off (the
-default).
+The GPU engine (`FDTD/gpu/`) runs the time loop on AMD (HIP) or NVIDIA (CUDA)
+GPUs — single GPU by default, or opt-in multi-GPU Cartesian x-slab domain
+decomposition. It reuses the multi-threaded CPU operator, so a run gives the
+same numbers as the multi-threaded engine, bit for bit, on every model it
+accepts. It needs CMake ≥ 3.21 and ROCm or the CUDA toolkit; nothing changes
+when it is off (the default).
 
 ```bash
 cmake .. -DENABLE_GPU=ON -DGPU_BACKEND=HIP \
@@ -141,40 +142,49 @@ Selecting it:
 
 | | |
 |---|---|
-| command line | `openEMS model.xml --engine=gpu --gpu-device=1` |
-| Python | `FDTD.Run(sim_path, engine='gpu', gpu_device=1)` |
+| command line | `openEMS model.xml --engine=gpu --gpu-device=0` |
+| multi-GPU (Cartesian) | `openEMS model.xml --engine=gpu --gpu-device=0,1` (or `--gpu-device=all`) |
+| Python | `FDTD.Run(sim_path, engine='gpu', gpu_device=0)` |
 | environment | `OPENEMS_ENGINE=gpu python3 my_script.py` — the default engine for every run that does not choose one; `OPENEMS_GPU_DEVICE` likewise for the device |
 
-`--gpu-device` takes an index, `pci:BB[:DD]` or `auto` (default: the first GPU
-that drives no display). The log line `Create FDTD engine (GPU: ...)` names
-the device that ran.
+`--gpu-device` takes a single index, `pci:BB[:DD]`, `auto` (default: the first
+GPU that drives no display), a comma-separated device list (e.g. `0,1` or
+`pci:03,pci:23`) for multi-GPU Cartesian x-slab domain decomposition, or `all`.
+The log line `Create FDTD engine (GPU: ...)` names the device that ran (plus a
+`GPU engine: multi-GPU x-slab decomposition ...` line when multiple GPUs are
+active).
 
-Supported: cartesian meshes, Gaussian, Dirac, step and custom excitations
-(not TFSF plane waves), PML (UPML) and Mur boundaries, lumped ports and lumped RLC elements, Drude/Lorentz materials with
-electric dispersion, conducting sheets, and every probe and field dump
-(frequency-domain E/H dumps, e.g. NF2FF boxes, accumulate on the GPU). Not
-supported: TFSF, Debye materials, magnetic (mu) dispersion, sinusoidal
-excitation (its steady-state detection), local absorbing sheets (`AddAbsorbingBC`) and cylindrical
-coordinates. Such a model is refused at setup with `not supported by the GPU
-engine: ...` and setup error code 4; there is no silent fallback to the CPU.
-With the engine taken from `OPENEMS_ENGINE`, a Python script then exits with
-code 4, since it did not ask for the GPU itself; `engine='gpu'` passed to
+Supported: Cartesian, cylindrical, and cylindrical multi-grid meshes; Gaussian,
+Dirac, step, sinusoidal (steady-state detection), custom, and TFSF plane-wave
+excitations; PML (UPML), Mur ABC, and local absorbing sheets (`AddAbsorbingBC`,
+`MUR_1ST` and `MUR_1ST_SA`); lumped ports and lumped RLC elements; Drude,
+Lorentz (electric and magnetic dispersion), Debye, and conducting-sheet
+materials; and every probe and field dump (Cartesian frequency-domain E, H, J,
+D, B, and rot(H) dumps, including NF2FF boxes, accumulate on the GPU).
+Unsupported extensions or multi-GPU on a cylindrical mesh are refused at setup
+with error code 4 and no silent CPU fallback. With the engine taken from
+`OPENEMS_ENGINE`, a Python script exits with code 4; `engine='gpu'` passed to
 `Run()` returns 4 as any setup error does. `engine='gpu'` on a build without
 the GPU engine raises `ValueError`.
 
-Speed: on an AMD Radeon RX 7900 XTX (`gfx1100`, ROCm 7.2.4), the 12.1 M-cell
-two-layer PCB model (`tests/gpu/models/user_pcb_12M.py`: PML_8, conducting-sheet
-copper, lumped and MSL ports, lumped RLC, 5-frequency NF2FF box) runs at
-8.6 Gcell/s (~34× the multi-threaded engine on a 24-core Threadripper 3960X) in
-1.19 GB of total card VRAM; the 12 M-cell `bench_box` runs at 9.5 Gcell/s
-(9.4 Gcell/s with a 5-frequency NF2FF box). On an NVIDIA RTX 5060 Ti (`sm_120`,
-CUDA 13.4), `user_pcb_12M` runs at 3.1 Gcell/s in 0.77 GB of card VRAM
-(`tests/gpu/baseline/gpu_results.txt`).
+Speed: on an AMD Radeon RX 7900 XTX (`gfx1100`, ROCm 7.2.4) with 2-step
+temporally blocked fused E+H stepping (`OPENEMS_GPU_FUSED=auto`):
+
+- 12.1 M-cell two-layer PCB (`tests/gpu/models/user_pcb_12M.py`: PML_8,
+  conducting-sheet copper, lumped/MSL ports, lumped RLC, 5-frequency NF2FF):
+  **12.9 Gcell/s** (~50× the multi-threaded engine on a 24-core Threadripper
+  3960X; CPU operator setup accelerated ~4.6× to ~3.2 s).
+- 12 M–48 M-cell PML_8 grids: **12.7–14.4 Gcell/s** on 1× RX 7900 XTX, scaling
+  to **21.3 Gcell/s** on 2× RX 7900 XTX (`--gpu-device=0,1`, 48 M cells, 2-step
+  fused multi-GPU even over host-staged PCIe; ~48 GiB combined VRAM).
+- On an NVIDIA RTX 5060 Ti (`sm_120`, CUDA 13.4): `user_pcb_12M` runs at
+  3.1+ Gcell/s in 0.77 GB VRAM (`tests/gpu/baseline/gpu_results.txt`), with
+  CUDA Graph capture enabled automatically (`OPENEMS_GPU_GRAPH=auto`).
 
 `tests/gpu/README.md` covers the GPU tests, the comparison harness against the
 CPU engines and the remaining environment variables (`OPENEMS_GPU_MIRROR`,
 `OPENEMS_GPU_FD`, `OPENEMS_GPU_COEFF`, `OPENEMS_GPU_FUSED`,
-`OPENEMS_GPU_CORE_LAUNCH`).
+`OPENEMS_GPU_GRAPH`, `OPENEMS_GPU_SHELL_OVERLAP`, `OPENEMS_GPU_CORE_LAUNCH`).
 
 ---
 
