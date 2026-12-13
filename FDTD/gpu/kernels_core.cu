@@ -2299,6 +2299,10 @@ struct gpu_upml
 	bool use_zslab2;	// interior2 uses direct z-slab UPML
 	unsigned shell2_n;	// 0..6 disjoint shell boxes for 2-step fused kernel
 	fused_box shell2[6];
+	gpuStream_t aux_stream;	// auxiliary stream to overlap shell2 with interior2
+	gpuEvent_t ev_pre;
+	gpuEvent_t ev_post;
+	bool aux_valid;
 };
 
 size_t gpu_upml_bytes_needed_ex(unsigned count, const gpu_upml_slab* slabs,
@@ -2340,6 +2344,12 @@ void gpu_upml_destroy(gpu_upml* u)
 	}
 	gpu_free(u->d_geom);
 	gpu_free(u->d_zslab);
+	if (u->aux_valid)
+	{
+		(void)gpuEventDestroy(u->ev_pre);
+		(void)gpuEventDestroy(u->ev_post);
+		(void)gpuStreamDestroy(u->aux_stream);
+	}
 	delete u;
 }
 
@@ -2658,6 +2668,31 @@ gpu_upml* gpu_upml_create_ex(const gpu_core_grid& g, unsigned count, const gpu_u
 		{
 			gpu_upml_destroy(u);
 			return NULL;
+		}
+	}
+	if (u->shell2_n > 0)
+	{
+		if (gpuStreamCreateWithFlags(&u->aux_stream, gpuStreamNonBlocking) == gpuSuccess)
+		{
+			if (gpuEventCreateWithFlags(&u->ev_pre, gpuEventDisableTiming) == gpuSuccess
+				&& gpuEventCreateWithFlags(&u->ev_post, gpuEventDisableTiming) == gpuSuccess)
+			{
+				u->aux_valid = true;
+			}
+			else
+			{
+				if (u->ev_pre) (void)gpuEventDestroy(u->ev_pre);
+				if (u->ev_post) (void)gpuEventDestroy(u->ev_post);
+				(void)gpuStreamDestroy(u->aux_stream);
+				u->ev_pre = 0;
+				u->ev_post = 0;
+				u->aux_stream = 0;
+				(void)gpuGetLastError();
+			}
+		}
+		else
+		{
+			(void)gpuGetLastError();
 		}
 	}
 	u->bytes = upml_bytes(u->total, t, double_buffer_volt, double_buffer_curr);
@@ -3089,7 +3124,28 @@ bool launch_fused2_shape(const gpu_core_grid& g, unsigned px, const float* volt_
 	const unsigned BY_ACT = BY - 3;
 	const size_t comp = (size_t)g.nx * g.ny * g.nzp;
 	const fused_box box = (upml && upml->count) ? upml->interior2 : fused_box{0, g.nx, 0, g.ny, 0, g.nz};
-	if (box.x0 < box.x1 && box.y0 < box.y1 && box.z0 < box.z1)
+	const bool have_int = (box.x0 < box.x1 && box.y0 < box.y1 && box.z0 < box.z1);
+	const bool have_shell = (upml && upml->count && upml->shell2_n > 0);
+	static int overlap_env = -1;
+	if (overlap_env < 0)
+	{
+		const char* e = getenv("OPENEMS_GPU_SHELL_OVERLAP");
+		if (e && !strcmp(e, "0"))
+			overlap_env = 0;
+		else if (e && !strcmp(e, "1"))
+			overlap_env = 1;
+		else
+			overlap_env = 2; // auto: overlap on planar/short-z grids (nz <= 128)
+	}
+	const bool do_overlap = have_int && have_shell && upml->aux_valid
+							&& (overlap_env == 1 || (overlap_env == 2 && g.nz <= 128u));
+	if (do_overlap)
+	{
+		if (!GPU_CHECK(gpuEventRecord(upml->ev_pre, st))
+			|| !GPU_CHECK(gpuStreamWaitEvent(upml->aux_stream, upml->ev_pre, 0)))
+			return false;
+	}
+	if (have_int)
 	{
 		const dim3 block(BX, BY, 1);
 		const dim3 grid(((box.z1 - box.z0) + BX_ACT - 1) / BX_ACT,
@@ -3115,7 +3171,7 @@ bool launch_fused2_shape(const gpu_core_grid& g, unsigned px, const float* volt_
 		if (!GPU_CHECK_LAUNCH())
 			return false;
 	}
-	if (upml && upml->count && upml->shell2_n > 0)
+	if (have_shell)
 	{
 		// On HIP (gfx1100), 64x16 fits both y-min/y-max PML_8 slabs (10-11 lines)
 		// in a single y-block (BY_ACT=13) with 0 spills; on CUDA, 64x8 avoids
@@ -3146,10 +3202,17 @@ bool launch_fused2_shape(const gpu_core_grid& g, unsigned px, const float* volt_
 			const dim3 sblock(SBX, SBY, 1);
 			const upml_half hv = upml_args(upml, 0, vp, true);
 			const upml_half hi = upml_args(upml, 1, cp, true);
-			k_step_fused2_shell<C_V, C_I, SBX, SBY><<<acc, sblock, 0, st>>>(
+			gpuStream_t shell_st = do_overlap ? upml->aux_stream : st;
+			k_step_fused2_shell<C_V, C_I, SBX, SBY><<<acc, sblock, 0, shell_st>>>(
 				g.nx, g.ny, g.nz, g.nzp, comp, SPX, sb, hv, hi,
 				volt_in, volt_out, curr_in, curr_out, qv, qi);
 			if (!GPU_CHECK_LAUNCH())
+				return false;
+		}
+		if (do_overlap)
+		{
+			if (!GPU_CHECK(gpuEventRecord(upml->ev_post, upml->aux_stream))
+				|| !GPU_CHECK(gpuStreamWaitEvent(st, upml->ev_post, 0)))
 				return false;
 		}
 	}

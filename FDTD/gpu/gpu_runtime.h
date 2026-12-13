@@ -52,8 +52,11 @@ typedef hipDeviceProp_t gpuDeviceProp_t;
 #define gpuMemsetAsync             hipMemsetAsync
 #define gpuMemGetInfo              hipMemGetInfo
 #define gpuStreamCreate            hipStreamCreate
+#define gpuStreamCreateWithFlags   hipStreamCreateWithFlags
+#define gpuStreamNonBlocking       hipStreamNonBlocking
 #define gpuStreamDestroy           hipStreamDestroy
 #define gpuStreamSynchronize       hipStreamSynchronize
+#define gpuStreamWaitEvent         hipStreamWaitEvent
 #define gpuStreamBeginCapture      hipStreamBeginCapture
 #define gpuStreamEndCapture        hipStreamEndCapture
 #define gpuStreamCaptureModeThreadLocal hipStreamCaptureModeThreadLocal
@@ -110,8 +113,11 @@ typedef cudaDeviceProp gpuDeviceProp_t;
 #define gpuMemsetAsync             cudaMemsetAsync
 #define gpuMemGetInfo              cudaMemGetInfo
 #define gpuStreamCreate            cudaStreamCreate
+#define gpuStreamCreateWithFlags   cudaStreamCreateWithFlags
+#define gpuStreamNonBlocking       cudaStreamNonBlocking
 #define gpuStreamDestroy           cudaStreamDestroy
 #define gpuStreamSynchronize       cudaStreamSynchronize
+#define gpuStreamWaitEvent         cudaStreamWaitEvent
 #define gpuStreamBeginCapture      cudaStreamBeginCapture
 #define gpuStreamEndCapture        cudaStreamEndCapture
 #define gpuStreamCaptureModeThreadLocal cudaStreamCaptureModeThreadLocal
