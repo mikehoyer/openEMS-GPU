@@ -593,9 +593,244 @@ k_step_fused_box(unsigned nx, unsigned ny, unsigned nz, unsigned nzp, size_t com
 	}
 }
 
-// Direct z-slab descriptor for k_step_fused_box_z: avoids any 6-slab search
-// and keeps every z row [0..nz) contiguous in one fused pass (zero partial
-// cache-line RFO across the z-PML boundary).
+// ---- 2-Step Temporally Blocked 2.5D X-Marching Fused E+H Kernel (T = 2) ------------
+//
+// Advances (V^n, I^n) -> (V^{n+2}, I^{n+2}) in a SINGLE global memory sweep,
+// halving compulsory field & coefficient-index VRAM traffic from 52 to 26 B/cell-step.
+//
+// Halo geometry per block of (BX x BY) threads:
+//   - Lower halo: 1 thread  (tx == 0, ty == 0)  -> computes V^1, I^1
+//   - Active:     BX-3 x BY-3 (tx in [1..BX-3], ty in [1..BY-3]) -> writes V^2, I^2
+//   - Upper halo: 2 threads:
+//       tx == BX-2 / ty == BY-2 -> computes V^1, I^1, V^2
+//       tx == BX-1 / ty == BY-1 -> computes V^1 only
+template <int C_V, int C_I, unsigned BX, unsigned BY>
+__global__ void __launch_bounds__(BX * BY)
+k_step_fused2_box(unsigned nx, unsigned ny, unsigned nz, unsigned nzp, size_t comp, unsigned px,
+				  fused_box box,
+				  const float* __restrict__ volt_in, float* __restrict__ volt_out,
+				  const float* __restrict__ curr_in, float* __restrict__ curr_out,
+				  coeff_args qv, coeff_args qi)
+{
+	// Reuse s_Ax/Ay/Az for V^1[i-1] (read in Stage B) and I^1[i-1] (written after
+	// Stage B, read in Stage C), cutting LDS by 33% (12.5 KiB for 64x8 -> 4 WGs/CU).
+	__shared__ float s_Ax[BY][BX + 1];
+	__shared__ float s_Ay[BY][BX + 1];
+	__shared__ float s_Az[BY][BX + 1];
+	__shared__ float s_V2x[BY][BX + 1];
+	__shared__ float s_V2y[BY][BX + 1];
+	__shared__ float s_V2z[BY][BX + 1];
+
+	const unsigned i_act0 = box.x0 + blockIdx.z * px;
+	if (i_act0 >= box.x1)
+		return;
+	const unsigned i_act1 = (i_act0 + px < box.x1) ? (i_act0 + px) : box.x1;
+	const unsigned i_lo = (i_act0 > 0) ? (i_act0 - 1) : 0;
+	const unsigned i_loop_end = (i_act1 < nx) ? (i_act1 + 1) : nx;
+
+	const unsigned tx = threadIdx.x;
+	const unsigned ty = threadIdx.y;
+	const unsigned BX_ACT = BX - 3;
+	const unsigned BY_ACT = BY - 3;
+	const int k_s = (int)(box.z0 + blockIdx.x * BX_ACT) + (int)tx - 1;
+	const int j_s = (int)(box.y0 + blockIdx.y * BY_ACT) + (int)ty - 1;
+	const bool valid_v1 = (k_s >= 0) && (k_s < (int)nz) && (j_s >= 0) && (j_s < (int)ny);
+	const bool valid_i1 = valid_v1 && (tx < BX - 1) && (ty < BY - 1);
+	const bool valid_v2 = valid_i1 && (tx >= 1) && (ty >= 1);
+	const bool active_jk = valid_v2 && (tx < BX - 2) && (ty < BY - 2)
+						   && ((unsigned)j_s < box.y1) && ((unsigned)k_s < box.z1);
+	const unsigned k = valid_v1 ? (unsigned)k_s : 0u;
+	const unsigned j = valid_v1 ? (unsigned)j_s : 0u;
+
+	const size_t plane = (size_t)ny * nzp;
+	const float* __restrict__ Vx_in = volt_in;
+	const float* __restrict__ Vy_in = volt_in + comp;
+	const float* __restrict__ Vz_in = volt_in + 2 * comp;
+	float* __restrict__ Vx_out = volt_out;
+	float* __restrict__ Vy_out = volt_out + comp;
+	float* __restrict__ Vz_out = volt_out + 2 * comp;
+	const float* __restrict__ Ix_in = curr_in;
+	const float* __restrict__ Iy_in = curr_in + comp;
+	const float* __restrict__ Iz_in = curr_in + 2 * comp;
+	float* __restrict__ Ix_out = curr_out;
+	float* __restrict__ Iy_out = curr_out + comp;
+	float* __restrict__ Iz_out = curr_out + 2 * comp;
+
+	size_t c = valid_v1 ? (((size_t)i_lo * ny + j) * nzp + k) : 0;
+	float v1x_p = 0.0f, v1y_p = 0.0f, v1z_p = 0.0f;
+	float i0x_p = 0.0f, i0y_p = 0.0f, i0z_p = 0.0f;
+	float i1x_pp = 0.0f, i1y_pp = 0.0f, i1z_pp = 0.0f;
+	float v2x_pp = 0.0f, v2y_pp = 0.0f, v2z_pp = 0.0f;
+	if (valid_v1 && i_lo > 0)
+	{
+		const size_t c_init = c - plane;
+		i0y_p = Iy_in[c_init];
+		i0z_p = Iz_in[c_init];
+	}
+
+	for (unsigned i = i_lo; i <= i_loop_end; ++i, c += plane)
+	{
+		float v1x = 0.0f, v1y = 0.0f, v1z = 0.0f;
+		float i0x = 0.0f, i0y = 0.0f, i0z = 0.0f;
+
+		// Stage A: compute V^1[i] from V^0[i], I^0[i], I^0[i-1]
+		if (i < nx && valid_v1)
+		{
+			float vv[3], vi[3];
+			load_coeff<C_V>(qv, c, comp, vv, vi);
+			i0x = Ix_in[c];
+			i0y = Iy_in[c];
+			i0z = Iz_in[c];
+			const float iy_im = (i == 0) ? i0y : i0y_p;
+			const float iz_im = (i == 0) ? i0z : i0z_p;
+			const float ix_jm = (j > 0) ? Ix_in[c - nzp] : i0x;
+			const float iz_jm = (j > 0) ? Iz_in[c - nzp] : i0z;
+			const float ix_km = (k > 0) ? Ix_in[c - 1] : 0.0f;
+			const float iy_km = (k > 0) ? Iy_in[c - 1] : 0.0f;
+
+			v1x = Vx_in[c] * vv[0] + vi[0] * (i0z - iz_jm - i0y + iy_km);
+			v1y = Vy_in[c] * vv[1] + vi[1] * (i0x - ix_km - i0z + iz_im);
+			v1z = Vz_in[c] * vv[2] + vi[2] * (i0y - iy_im - i0x + ix_jm);
+		}
+
+		// Stage B: compute I^1[i - 1] from I^0[i - 1], s_A (V^1[i - 1]), v1 (V^1[i])
+		float i1x_p = 0.0f, i1y_p = 0.0f, i1z_p = 0.0f;
+		if (i > i_lo && valid_i1)
+		{
+			const unsigned ip = i - 1;
+			if (ip + 1 < nx && j + 1 < ny)
+			{
+				const size_t c_prev = c - plane;
+				float ii[3], iv[3];
+				load_coeff<C_I>(qi, c_prev, comp, ii, iv);
+				const float vx_jp = s_Ax[ty + 1][tx];
+				const float vz_jp = s_Az[ty + 1][tx];
+				const float vx_kp = (k + 1 < nz) ? s_Ax[ty][tx + 1] : 0.0f;
+				const float vy_kp = (k + 1 < nz) ? s_Ay[ty][tx + 1] : 0.0f;
+				i1x_p = i0x_p * ii[0] + iv[0] * (v1z_p - vz_jp - v1y_p + vy_kp);
+				i1y_p = i0y_p * ii[1] + iv[1] * (v1x_p - vx_kp - v1z_p + v1z);
+				i1z_p = i0z_p * ii[2] + iv[2] * (v1y_p - v1y - v1x_p + vx_jp);
+			}
+			else
+			{
+				i1x_p = i0x_p;
+				i1y_p = i0y_p;
+				i1z_p = i0z_p;
+			}
+		}
+
+		__syncthreads();
+
+		if (i > i_lo && valid_i1)
+		{
+			s_Ax[ty][tx] = i1x_p;
+			s_Ay[ty][tx] = i1y_p;
+			s_Az[ty][tx] = i1z_p;
+		}
+
+		__syncthreads();
+
+		// Stage C: compute V^2[i - 1] from v1_p (V^1[i - 1]), s_A (I^1[i - 1]), i1_pp (I^1[i - 2])
+		float v2x_p = 0.0f, v2y_p = 0.0f, v2z_p = 0.0f;
+		if (i > i_lo && valid_v2)
+		{
+			const unsigned ip = i - 1;
+			if (ip >= i_act0)
+			{
+				const size_t c_prev = c - plane;
+				float vv[3], vi[3];
+				load_coeff<C_V>(qv, c_prev, comp, vv, vi);
+				const float iy_im = (ip == 0) ? i1y_p : i1y_pp;
+				const float iz_im = (ip == 0) ? i1z_p : i1z_pp;
+				const float ix_jm = (j > 0) ? s_Ax[ty - 1][tx] : i1x_p;
+				const float iz_jm = (j > 0) ? s_Az[ty - 1][tx] : i1z_p;
+				const float ix_km = (k > 0) ? s_Ax[ty][tx - 1] : 0.0f;
+				const float iy_km = (k > 0) ? s_Ay[ty][tx - 1] : 0.0f;
+
+				v2x_p = v1x_p * vv[0] + vi[0] * (i1z_p - iz_jm - i1y_p + iy_km);
+				v2y_p = v1y_p * vv[1] + vi[1] * (i1x_p - ix_km - i1z_p + iz_im);
+				v2z_p = v1z_p * vv[2] + vi[2] * (i1y_p - iy_im - i1x_p + ix_jm);
+
+				if (active_jk && ip < i_act1)
+				{
+					Vx_out[c_prev] = v2x_p;
+					Vy_out[c_prev] = v2y_p;
+					Vz_out[c_prev] = v2z_p;
+				}
+			}
+		}
+
+		// Stage D: compute I^2[i - 2] from i1_pp (I^1[i - 2]), s_V2 (V^2[i - 2]), v2_p (V^2[i - 1])
+		if (i >= i_act0 + 2 && active_jk)
+		{
+			const unsigned ipp = i - 2;
+			if (ipp < i_act1)
+			{
+				const size_t c_pp = c - 2 * plane;
+				if (ipp + 1 < nx && j + 1 < ny)
+				{
+					float ii[3], iv[3];
+					load_coeff<C_I>(qi, c_pp, comp, ii, iv);
+					const float vx_jp = s_V2x[ty + 1][tx];
+					const float vz_jp = s_V2z[ty + 1][tx];
+					const float vx_kp = (k + 1 < nz) ? s_V2x[ty][tx + 1] : 0.0f;
+					const float vy_kp = (k + 1 < nz) ? s_V2y[ty][tx + 1] : 0.0f;
+					Ix_out[c_pp] = i1x_pp * ii[0] + iv[0] * (v2z_pp - vz_jp - v2y_pp + vy_kp);
+					Iy_out[c_pp] = i1y_pp * ii[1] + iv[1] * (v2x_pp - vx_kp - v2z_pp + v2z_p);
+					Iz_out[c_pp] = i1z_pp * ii[2] + iv[2] * (v2y_pp - v2y_p - v2x_pp + vx_jp);
+				}
+				else
+				{
+					Ix_out[c_pp] = i1x_pp;
+					Iy_out[c_pp] = i1y_pp;
+					Iz_out[c_pp] = i1z_pp;
+				}
+			}
+		}
+
+		__syncthreads();
+
+		if (i < nx && valid_v1)
+		{
+			s_Ax[ty][tx] = v1x;
+			s_Ay[ty][tx] = v1y;
+			s_Az[ty][tx] = v1z;
+		}
+		if (i > i_lo && valid_v2 && (i - 1) >= i_act0)
+		{
+			s_V2x[ty][tx] = v2x_p;
+			s_V2y[ty][tx] = v2y_p;
+			s_V2z[ty][tx] = v2z_p;
+		}
+
+		v1x_p = v1x;
+		v1y_p = v1y;
+		v1z_p = v1z;
+		i0x_p = i0x;
+		i0y_p = i0y;
+		i0z_p = i0z;
+		i1x_pp = i1x_p;
+		i1y_pp = i1y_p;
+		i1z_pp = i1z_p;
+		v2x_pp = v2x_p;
+		v2y_pp = v2y_p;
+		v2z_pp = v2z_p;
+
+		if (i < i_loop_end)
+			__syncthreads();
+	}
+
+	// Final plane I^2[nx - 1] = I^1[nx - 1] = I^0[nx - 1] when i_act1 == nx.
+	if (i_act1 == nx && active_jk)
+	{
+		const size_t c_fin = c - 2 * plane;
+		Ix_out[c_fin] = i1x_pp;
+		Iy_out[c_fin] = i1y_pp;
+		Iz_out[c_fin] = i1z_pp;
+	}
+}
+
+// Direct z-slab descriptor for k_step_fused_box_z and k_step_fused2_box_z.
 struct zslab_args
 {
 	unsigned zmin_end;			// 0 if no z-min slab; else k < zmin_end is in z-min
@@ -616,6 +851,852 @@ struct zslab_args
 	float* __restrict__ flux_i_out;
 	unsigned idx16_i;
 };
+
+// Direct z-slab 2-step fused kernel: keeps z = [0..nz) contiguous, holds
+// intermediate Fv^1 and Fi^1 in registers (zero intermediate flux traffic),
+// and writes V^2, I^2, Fv^2, Fi^2 once per 2 timesteps.
+template <int C_V, int C_I, unsigned BX, unsigned BY>
+__global__ void __launch_bounds__(BX * BY)
+k_step_fused2_box_z(unsigned nx, unsigned ny, unsigned nz, unsigned nzp, size_t comp, unsigned px,
+					fused_box box, const zslab_args* __restrict__ zs_ptr,
+					const float* __restrict__ flux_v_in, float* __restrict__ flux_v_out,
+					const float* __restrict__ flux_i_in, float* __restrict__ flux_i_out,
+					const float* __restrict__ volt_in, float* __restrict__ volt_out,
+					const float* __restrict__ curr_in, float* __restrict__ curr_out,
+					coeff_args qv, coeff_args qi)
+{
+	__shared__ float s_Ax[BY][BX + 1];
+	__shared__ float s_Ay[BY][BX + 1];
+	__shared__ float s_Az[BY][BX + 1];
+	__shared__ float s_V2x[BY][BX + 1];
+	__shared__ float s_V2y[BY][BX + 1];
+	__shared__ float s_V2z[BY][BX + 1];
+
+	const unsigned i_act0 = box.x0 + blockIdx.z * px;
+	if (i_act0 >= box.x1)
+		return;
+	const unsigned i_act1 = (i_act0 + px < box.x1) ? (i_act0 + px) : box.x1;
+	const unsigned i_lo = (i_act0 > 0) ? (i_act0 - 1) : 0;
+	const unsigned i_loop_end = (i_act1 < nx) ? (i_act1 + 1) : nx;
+
+	const unsigned tx = threadIdx.x;
+	const unsigned ty = threadIdx.y;
+	const unsigned BX_ACT = BX - 3;
+	const unsigned BY_ACT = BY - 3;
+	const int k_s = (int)(box.z0 + blockIdx.x * BX_ACT) + (int)tx - 1;
+	const int j_s = (int)(box.y0 + blockIdx.y * BY_ACT) + (int)ty - 1;
+	const bool valid_v1 = (k_s >= 0) && (k_s < (int)nz) && (j_s >= 0) && (j_s < (int)ny);
+	const bool valid_i1 = valid_v1 && (tx < BX - 1) && (ty < BY - 1);
+	const bool valid_v2 = valid_i1 && (tx >= 1) && (ty >= 1);
+	const bool active_jk = valid_v2 && (tx < BX - 2) && (ty < BY - 2)
+						   && ((unsigned)j_s < box.y1) && ((unsigned)k_s < box.z1);
+	const unsigned k = valid_v1 ? (unsigned)k_s : 0u;
+	const unsigned j = valid_v1 ? (unsigned)j_s : 0u;
+
+	const bool is_zmin = valid_v1 && (k < zs_ptr->zmin_end);
+	const bool is_zmax = valid_v1 && (k >= zs_ptr->zmax_start);
+	const bool has_zpml = is_zmin || is_zmax;
+	const unsigned z_stride0 = zs_ptr->s_ny[0] * zs_ptr->s_nz[0];
+	const unsigned z_stride1 = zs_ptr->s_ny[1] * zs_ptr->s_nz[1];
+	const unsigned z_comp0 = (unsigned)zs_ptr->comp[0];
+	const unsigned z_comp1 = (unsigned)zs_ptr->comp[1];
+	const unsigned z_cdelta0 = (unsigned)(zs_ptr->cell[0] - zs_ptr->off[0]);
+	const unsigned z_cdelta1 = (unsigned)(zs_ptr->cell[1] - zs_ptr->off[1]);
+	unsigned z_flux = 0;
+	if (has_zpml)
+	{
+		const int s = is_zmax ? 1 : 0;
+		const unsigned lk = is_zmax ? (k - zs_ptr->zmax_start) : k;
+		const unsigned lj = j - zs_ptr->s_y0[s];
+		const unsigned li = i_lo - zs_ptr->s_x0[s];
+		const unsigned zs_i = is_zmax ? z_stride1 : z_stride0;
+		const unsigned l0 = li * zs_i + lj * zs_ptr->s_nz[s] + lk;
+		z_flux = (unsigned)zs_ptr->off[s] + l0;
+	}
+	const void* __restrict__ idx_v = zs_ptr->idx_v;
+	const float* __restrict__ tab_v = zs_ptr->tab_v;
+	const unsigned idx16_v = zs_ptr->idx16_v;
+	const void* __restrict__ idx_i = zs_ptr->idx_i;
+	const float* __restrict__ tab_i = zs_ptr->tab_i;
+	const unsigned idx16_i = zs_ptr->idx16_i;
+
+	const size_t plane = (size_t)ny * nzp;
+	const float* __restrict__ Vx_in = volt_in;
+	const float* __restrict__ Vy_in = volt_in + comp;
+	const float* __restrict__ Vz_in = volt_in + 2 * comp;
+	float* __restrict__ Vx_out = volt_out;
+	float* __restrict__ Vy_out = volt_out + comp;
+	float* __restrict__ Vz_out = volt_out + 2 * comp;
+	const float* __restrict__ Ix_in = curr_in;
+	const float* __restrict__ Iy_in = curr_in + comp;
+	const float* __restrict__ Iz_in = curr_in + 2 * comp;
+	float* __restrict__ Ix_out = curr_out;
+	float* __restrict__ Iy_out = curr_out + comp;
+	float* __restrict__ Iz_out = curr_out + 2 * comp;
+
+	size_t c = valid_v1 ? (((size_t)i_lo * ny + j) * nzp + k) : 0;
+	float v1x_p = 0.0f, v1y_p = 0.0f, v1z_p = 0.0f;
+	float i0x_p = 0.0f, i0y_p = 0.0f, i0z_p = 0.0f;
+	float i1x_pp = 0.0f, i1y_pp = 0.0f, i1z_pp = 0.0f;
+	float fv1x_p = 0.0f, fv1y_p = 0.0f, fv1z_p = 0.0f;
+	float fi1x_pp = 0.0f, fi1y_pp = 0.0f, fi1z_pp = 0.0f;
+	if (valid_v1 && i_lo > 0)
+	{
+		const size_t c_init = c - plane;
+		i0y_p = Iy_in[c_init];
+		i0z_p = Iz_in[c_init];
+	}
+
+	for (unsigned i = i_lo; i <= i_loop_end; ++i, c += plane, z_flux += (is_zmax ? z_stride1 : z_stride0))
+	{
+		const unsigned z_stride_i = is_zmax ? z_stride1 : z_stride0;
+		const unsigned z_comp = is_zmax ? z_comp1 : z_comp0;
+		const unsigned z_cdelta = is_zmax ? z_cdelta1 : z_cdelta0;
+		float v1x = 0.0f, v1y = 0.0f, v1z = 0.0f;
+		float i0x = 0.0f, i0y = 0.0f, i0z = 0.0f;
+		float fv1x = 0.0f, fv1y = 0.0f, fv1z = 0.0f;
+
+		// Stage A: V^1[i] (+ Fv^1[i] in registers)
+		if (i < nx && valid_v1)
+		{
+			float vv[3], vi[3];
+			load_coeff<C_V>(qv, c, comp, vv, vi);
+			i0x = Ix_in[c];
+			i0y = Iy_in[c];
+			i0z = Iz_in[c];
+			const float iy_im = (i == 0) ? i0y : i0y_p;
+			const float iz_im = (i == 0) ? i0z : i0z_p;
+			const float ix_jm = (j > 0) ? Ix_in[c - nzp] : i0x;
+			const float iz_jm = (j > 0) ? Iz_in[c - nzp] : i0z;
+			const float ix_km = (k > 0) ? Ix_in[c - 1] : 0.0f;
+			const float iy_km = (k > 0) ? Iy_in[c - 1] : 0.0f;
+			const float dx_i = i0z - iz_jm - i0y + iy_km;
+			const float dy_i = i0x - ix_km - i0z + iz_im;
+			const float dz_i = i0y - iy_im - i0x + ix_jm;
+			v1x = Vx_in[c];
+			v1y = Vy_in[c];
+			v1z = Vz_in[c];
+			if (!has_zpml)
+			{
+				v1x = v1x * vv[0] + vi[0] * dx_i;
+				v1y = v1y * vv[1] + vi[1] * dy_i;
+				v1z = v1z * vv[2] + vi[2] * dz_i;
+			}
+			else
+			{
+				const unsigned z_cell = z_flux + z_cdelta;
+				const size_t rv = idx16_v ? (size_t)static_cast<const unsigned short*>(idx_v)[z_cell]
+										  : (size_t)static_cast<const unsigned*>(idx_v)[z_cell];
+				const float* __restrict__ tv = tab_v + 9 * rv;
+				{
+					const float f = upml_pre(flux_v_in, z_flux, tv[0], tv[3], v1x);
+					v1x = v1x * vv[0] + vi[0] * dx_i;
+					fv1x = v1x;
+					v1x = f + tv[6] * v1x;
+				}
+				{
+					const float f = upml_pre(flux_v_in, z_flux + z_comp, tv[1], tv[4], v1y);
+					v1y = v1y * vv[1] + vi[1] * dy_i;
+					fv1y = v1y;
+					v1y = f + tv[7] * v1y;
+				}
+				{
+					const float f = upml_pre(flux_v_in, z_flux + 2 * z_comp, tv[2], tv[5], v1z);
+					v1z = v1z * vv[2] + vi[2] * dz_i;
+					fv1z = v1z;
+					v1z = f + tv[8] * v1z;
+				}
+			}
+		}
+
+		// Stage B: I^1[i - 1] (+ Fi^1[i - 1] in registers)
+		float i1x_p = 0.0f, i1y_p = 0.0f, i1z_p = 0.0f;
+		float fi1x_p = 0.0f, fi1y_p = 0.0f, fi1z_p = 0.0f;
+		if (i > i_lo && valid_i1)
+		{
+			const unsigned ip = i - 1;
+			const bool core_h = (ip + 1 < nx && j + 1 < ny);
+			i1x_p = i0x_p;
+			i1y_p = i0y_p;
+			i1z_p = i0z_p;
+			if (core_h || has_zpml)
+			{
+				float ii[3] = {0.0f, 0.0f, 0.0f}, iv[3] = {0.0f, 0.0f, 0.0f};
+				float dx_v = 0.0f, dy_v = 0.0f, dz_v = 0.0f;
+				if (core_h)
+				{
+					const size_t c_prev = c - plane;
+					load_coeff<C_I>(qi, c_prev, comp, ii, iv);
+					const float vx_jp = s_Ax[ty + 1][tx];
+					const float vz_jp = s_Az[ty + 1][tx];
+					const float vx_kp = (k + 1 < nz) ? s_Ax[ty][tx + 1] : 0.0f;
+					const float vy_kp = (k + 1 < nz) ? s_Ay[ty][tx + 1] : 0.0f;
+					dx_v = v1z_p - vz_jp - v1y_p + vy_kp;
+					dy_v = v1x_p - vx_kp - v1z_p + v1z;
+					dz_v = v1y_p - v1y - v1x_p + vx_jp;
+				}
+				if (!has_zpml)
+				{
+					i1x_p = i1x_p * ii[0] + iv[0] * dx_v;
+					i1y_p = i1y_p * ii[1] + iv[1] * dy_v;
+					i1z_p = i1z_p * ii[2] + iv[2] * dz_v;
+				}
+				else
+				{
+					const unsigned z_flux_p = z_flux - z_stride_i;
+					const unsigned z_cell_p = z_flux_p + z_cdelta;
+					const size_t ri = idx16_i ? (size_t)static_cast<const unsigned short*>(idx_i)[z_cell_p]
+											  : (size_t)static_cast<const unsigned*>(idx_i)[z_cell_p];
+					const float* __restrict__ ti = tab_i + 9 * ri;
+					{
+						const float f = upml_pre(flux_i_in, z_flux_p, ti[0], ti[3], i1x_p);
+						if (core_h)
+							i1x_p = i1x_p * ii[0] + iv[0] * dx_v;
+						fi1x_p = i1x_p;
+						i1x_p = f + ti[6] * i1x_p;
+					}
+					{
+						const float f = upml_pre(flux_i_in, z_flux_p + z_comp, ti[1], ti[4], i1y_p);
+						if (core_h)
+							i1y_p = i1y_p * ii[1] + iv[1] * dy_v;
+						fi1y_p = i1y_p;
+						i1y_p = f + ti[7] * i1y_p;
+					}
+					{
+						const float f = upml_pre(flux_i_in, z_flux_p + 2 * z_comp, ti[2], ti[5], i1z_p);
+						if (core_h)
+							i1z_p = i1z_p * ii[2] + iv[2] * dz_v;
+						fi1z_p = i1z_p;
+						i1z_p = f + ti[8] * i1z_p;
+					}
+				}
+			}
+		}
+		i0x_p = i0x;
+		i0y_p = i0y;
+		i0z_p = i0z;
+
+		__syncthreads();
+
+		if (i > i_lo && valid_i1)
+		{
+			s_Ax[ty][tx] = i1x_p;
+			s_Ay[ty][tx] = i1y_p;
+			s_Az[ty][tx] = i1z_p;
+		}
+
+		__syncthreads();
+
+		// Stage C: V^2[i - 1] (+ Fv^2[i - 1] written if active)
+		float v2x_p = 0.0f, v2y_p = 0.0f, v2z_p = 0.0f;
+		if (i > i_lo && valid_v2)
+		{
+			const unsigned ip = i - 1;
+			if (ip >= i_act0)
+			{
+				const size_t c_prev = c - plane;
+				const bool write_v2 = active_jk && (ip < i_act1);
+				float vv[3], vi[3];
+				load_coeff<C_V>(qv, c_prev, comp, vv, vi);
+				const float i1x_c = s_Ax[ty][tx];
+				const float i1y_c = s_Ay[ty][tx];
+				const float i1z_c = s_Az[ty][tx];
+				const float iy_im = (ip == 0) ? i1y_c : i1y_pp;
+				const float iz_im = (ip == 0) ? i1z_c : i1z_pp;
+				const float ix_jm = (j > 0) ? s_Ax[ty - 1][tx] : i1x_c;
+				const float iz_jm = (j > 0) ? s_Az[ty - 1][tx] : i1z_c;
+				const float ix_km = (k > 0) ? s_Ax[ty][tx - 1] : 0.0f;
+				const float iy_km = (k > 0) ? s_Ay[ty][tx - 1] : 0.0f;
+				const float dx_i = i1z_c - iz_jm - i1y_c + iy_km;
+				const float dy_i = i1x_c - ix_km - i1z_c + iz_im;
+				const float dz_i = i1y_c - iy_im - i1x_c + ix_jm;
+				if (!has_zpml)
+				{
+					v2x_p = v1x_p * vv[0] + vi[0] * dx_i;
+					v2y_p = v1y_p * vv[1] + vi[1] * dy_i;
+					v2z_p = v1z_p * vv[2] + vi[2] * dz_i;
+				}
+				else
+				{
+					const unsigned z_flux_p = z_flux - z_stride_i;
+					const unsigned z_cell_p = z_flux_p + z_cdelta;
+					const size_t rv = idx16_v ? (size_t)static_cast<const unsigned short*>(idx_v)[z_cell_p]
+											  : (size_t)static_cast<const unsigned*>(idx_v)[z_cell_p];
+					const float* __restrict__ tv = tab_v + 9 * rv;
+					{
+						const float f = tv[0] * v1x_p - tv[3] * fv1x_p;
+						v2x_p = fv1x_p * vv[0] + vi[0] * dx_i;
+						upml_post(flux_v_out, z_flux_p, f, tv[6], v2x_p, write_v2);
+					}
+					{
+						const float f = tv[1] * v1y_p - tv[4] * fv1y_p;
+						v2y_p = fv1y_p * vv[1] + vi[1] * dy_i;
+						upml_post(flux_v_out, z_flux_p + z_comp, f, tv[7], v2y_p, write_v2);
+					}
+					{
+						const float f = tv[2] * v1z_p - tv[5] * fv1z_p;
+						v2z_p = fv1z_p * vv[2] + vi[2] * dz_i;
+						upml_post(flux_v_out, z_flux_p + 2 * z_comp, f, tv[8], v2z_p, write_v2);
+					}
+				}
+				if (write_v2)
+				{
+					Vx_out[c_prev] = v2x_p;
+					Vy_out[c_prev] = v2y_p;
+					Vz_out[c_prev] = v2z_p;
+				}
+			}
+		}
+		v1x_p = v1x;
+		v1y_p = v1y;
+		v1z_p = v1z;
+		fv1x_p = fv1x;
+		fv1y_p = fv1y;
+		fv1z_p = fv1z;
+
+		// Stage D: I^2[i - 2] (+ Fi^2[i - 2] written)
+		if (i >= i_act0 + 2 && active_jk)
+		{
+			const unsigned ipp = i - 2;
+			if (ipp < i_act1)
+			{
+				const size_t c_pp = c - 2 * plane;
+				const bool core_h = (ipp + 1 < nx && j + 1 < ny);
+				float ox = i1x_pp, oy = i1y_pp, oz = i1z_pp;
+				if (core_h || has_zpml)
+				{
+					float ii[3] = {0.0f, 0.0f, 0.0f}, iv[3] = {0.0f, 0.0f, 0.0f};
+					float dx_v = 0.0f, dy_v = 0.0f, dz_v = 0.0f;
+					if (core_h)
+					{
+						load_coeff<C_I>(qi, c_pp, comp, ii, iv);
+						const float v2x_pp = s_V2x[ty][tx];
+						const float v2y_pp = s_V2y[ty][tx];
+						const float v2z_pp = s_V2z[ty][tx];
+						const float vx_jp = s_V2x[ty + 1][tx];
+						const float vz_jp = s_V2z[ty + 1][tx];
+						const float vx_kp = (k + 1 < nz) ? s_V2x[ty][tx + 1] : 0.0f;
+						const float vy_kp = (k + 1 < nz) ? s_V2y[ty][tx + 1] : 0.0f;
+						dx_v = v2z_pp - vz_jp - v2y_pp + vy_kp;
+						dy_v = v2x_pp - vx_kp - v2z_pp + v2z_p;
+						dz_v = v2y_pp - v2y_p - v2x_pp + vx_jp;
+					}
+					if (!has_zpml)
+					{
+						ox = ox * ii[0] + iv[0] * dx_v;
+						oy = oy * ii[1] + iv[1] * dy_v;
+						oz = oz * ii[2] + iv[2] * dz_v;
+					}
+					else
+					{
+						const unsigned z_flux_pp = z_flux - 2 * z_stride_i;
+						const unsigned z_cell_pp = z_flux_pp + z_cdelta;
+						const size_t ri = idx16_i ? (size_t)static_cast<const unsigned short*>(idx_i)[z_cell_pp]
+												  : (size_t)static_cast<const unsigned*>(idx_i)[z_cell_pp];
+						const float* __restrict__ ti = tab_i + 9 * ri;
+						{
+							const float f = ti[0] * ox - ti[3] * fi1x_pp;
+							ox = core_h ? (fi1x_pp * ii[0] + iv[0] * dx_v) : fi1x_pp;
+							upml_post(flux_i_out, z_flux_pp, f, ti[6], ox, true);
+						}
+						{
+							const float f = ti[1] * oy - ti[4] * fi1y_pp;
+							oy = core_h ? (fi1y_pp * ii[1] + iv[1] * dy_v) : fi1y_pp;
+							upml_post(flux_i_out, z_flux_pp + z_comp, f, ti[7], oy, true);
+						}
+						{
+							const float f = ti[2] * oz - ti[5] * fi1z_pp;
+							oz = core_h ? (fi1z_pp * ii[2] + iv[2] * dz_v) : fi1z_pp;
+							upml_post(flux_i_out, z_flux_pp + 2 * z_comp, f, ti[8], oz, true);
+						}
+					}
+				}
+				Ix_out[c_pp] = ox;
+				Iy_out[c_pp] = oy;
+				Iz_out[c_pp] = oz;
+			}
+		}
+
+		__syncthreads();
+
+		i1x_pp = (i > i_lo && valid_i1) ? s_Ax[ty][tx] : 0.0f;
+		i1y_pp = (i > i_lo && valid_i1) ? s_Ay[ty][tx] : 0.0f;
+		i1z_pp = (i > i_lo && valid_i1) ? s_Az[ty][tx] : 0.0f;
+		if (i < nx && valid_v1)
+		{
+			s_Ax[ty][tx] = v1x_p;
+			s_Ay[ty][tx] = v1y_p;
+			s_Az[ty][tx] = v1z_p;
+		}
+		if (i > i_lo && valid_v2 && (i - 1) >= i_act0)
+		{
+			s_V2x[ty][tx] = v2x_p;
+			s_V2y[ty][tx] = v2y_p;
+			s_V2z[ty][tx] = v2z_p;
+		}
+
+		fi1x_pp = fi1x_p;
+		fi1y_pp = fi1y_p;
+		fi1z_pp = fi1z_p;
+
+		if (i < i_loop_end)
+			__syncthreads();
+	}
+
+	// Final plane I^2[nx - 1] when i_act1 == nx.
+	if (i_act1 == nx && active_jk)
+	{
+		const size_t c_fin = c - 2 * plane;
+		float ox = i1x_pp, oy = i1y_pp, oz = i1z_pp;
+		if (has_zpml)
+		{
+			const unsigned z_stride_i = is_zmax ? z_stride1 : z_stride0;
+			const unsigned z_comp = is_zmax ? z_comp1 : z_comp0;
+			const unsigned z_cdelta = is_zmax ? z_cdelta1 : z_cdelta0;
+			const unsigned z_flux_pp = z_flux - 2 * z_stride_i;
+			const unsigned z_cell_pp = z_flux_pp + z_cdelta;
+			const size_t ri = idx16_i ? (size_t)static_cast<const unsigned short*>(idx_i)[z_cell_pp]
+									  : (size_t)static_cast<const unsigned*>(idx_i)[z_cell_pp];
+			const float* __restrict__ ti = tab_i + 9 * ri;
+			{
+				const float f = ti[0] * ox - ti[3] * fi1x_pp;
+				ox = fi1x_pp;
+				upml_post(flux_i_out, z_flux_pp, f, ti[6], ox, true);
+			}
+			{
+				const float f = ti[1] * oy - ti[4] * fi1y_pp;
+				oy = fi1y_pp;
+				upml_post(flux_i_out, z_flux_pp + z_comp, f, ti[7], oy, true);
+			}
+			{
+				const float f = ti[2] * oz - ti[5] * fi1z_pp;
+				oz = fi1z_pp;
+				upml_post(flux_i_out, z_flux_pp + 2 * z_comp, f, ti[8], oz, true);
+			}
+		}
+		Ix_out[c_fin] = ox;
+		Iy_out[c_fin] = oy;
+		Iz_out[c_fin] = oz;
+	}
+}
+
+__device__ inline bool upml_locate_2(const upml_geom* __restrict__ g, unsigned i, unsigned j, unsigned k,
+									 size_t* flux_x, size_t* cell_pos, size_t* slab_comp)
+{
+	const unsigned count = g->count;
+#pragma unroll
+	for (unsigned s = 0; s < GPU_UPML_MAX_SLABS; ++s)
+	{
+		if (s >= count)
+			break;
+		const unsigned li = i - g->start[s][0];
+		const unsigned lj = j - g->start[s][1];
+		const unsigned lk = k - g->start[s][2];
+		if (li < g->num[s][0] && lj < g->num[s][1] && lk < g->num[s][2])
+		{
+			const size_t l = ((size_t)li * g->num[s][1] + lj) * g->num[s][2] + lk;
+			*flux_x = g->off[s] + l;
+			*cell_pos = g->cell[s] + l;
+			*slab_comp = g->comp[s];
+			return true;
+		}
+	}
+	return false;
+}
+
+struct shell2_boxes
+{
+	unsigned count;
+	fused_box box[6];
+	unsigned gk[6], gj[6], gi[6];
+	unsigned off[7];
+};
+
+// General 2-step fused UPML shell kernel: dispatches all x/y (or fallback)
+// shell boxes in a single launch, advancing (V^n, I^n, Fv^n, Fi^n) ->
+// (V^{n+2}, I^{n+2}, Fv^{n+2}, Fi^{n+2}) in one pass.
+template <int C_V, int C_I, unsigned BX, unsigned BY>
+__global__ void __launch_bounds__(BX * BY)
+k_step_fused2_shell(unsigned nx, unsigned ny, unsigned nz, unsigned nzp, size_t comp, unsigned px,
+					shell2_boxes sb, upml_half hv, upml_half hi,
+					const float* __restrict__ volt_in, float* __restrict__ volt_out,
+					const float* __restrict__ curr_in, float* __restrict__ curr_out,
+					coeff_args qv, coeff_args qi)
+{
+	__shared__ float s_Ax[BY][BX + 1];
+	__shared__ float s_Ay[BY][BX + 1];
+	__shared__ float s_Az[BY][BX + 1];
+	__shared__ float s_V2x[BY][BX + 1];
+	__shared__ float s_V2y[BY][BX + 1];
+	__shared__ float s_V2z[BY][BX + 1];
+
+	const unsigned bid = blockIdx.x;
+	unsigned b = 0;
+#pragma unroll
+	for (unsigned s = 0; s < 6; ++s)
+		if (s < sb.count && bid >= sb.off[s])
+			b = s;
+	const unsigned rem = bid - sb.off[b];
+	const unsigned plane_b = sb.gk[b] * sb.gj[b];
+	const unsigned bi = rem / plane_b;
+	const unsigned r2 = rem - bi * plane_b;
+	const unsigned bj = r2 / sb.gk[b];
+	const unsigned bk = r2 - bj * sb.gk[b];
+
+	const fused_box box = sb.box[b];
+	const unsigned i_act0 = box.x0 + bi * px;
+	if (i_act0 >= box.x1)
+		return;
+	const unsigned i_act1 = (i_act0 + px < box.x1) ? (i_act0 + px) : box.x1;
+	const unsigned i_lo = (i_act0 > 0) ? (i_act0 - 1) : 0;
+	const unsigned i_loop_end = (i_act1 < nx) ? (i_act1 + 1) : nx;
+
+	const unsigned tx = threadIdx.x;
+	const unsigned ty = threadIdx.y;
+	const unsigned BX_ACT = BX - 3;
+	const unsigned BY_ACT = BY - 3;
+	const int k_s = (int)(box.z0 + bk * BX_ACT) + (int)tx - 1;
+	const int j_s = (int)(box.y0 + bj * BY_ACT) + (int)ty - 1;
+	const bool valid_v1 = (k_s >= 0) && (k_s < (int)nz) && (j_s >= 0) && (j_s < (int)ny);
+	const bool valid_i1 = valid_v1 && (tx < BX - 1) && (ty < BY - 1);
+	const bool valid_v2 = valid_i1 && (tx >= 1) && (ty >= 1);
+	const bool active_jk = valid_v2 && (tx < BX - 2) && (ty < BY - 2)
+						   && ((unsigned)j_s < box.y1) && ((unsigned)k_s < box.z1);
+	const unsigned k = valid_v1 ? (unsigned)k_s : 0u;
+	const unsigned j = valid_v1 ? (unsigned)j_s : 0u;
+
+	const size_t plane = (size_t)ny * nzp;
+	const float* __restrict__ Vx_in = volt_in;
+	const float* __restrict__ Vy_in = volt_in + comp;
+	const float* __restrict__ Vz_in = volt_in + 2 * comp;
+	float* __restrict__ Vx_out = volt_out;
+	float* __restrict__ Vy_out = volt_out + comp;
+	float* __restrict__ Vz_out = volt_out + 2 * comp;
+	const float* __restrict__ Ix_in = curr_in;
+	const float* __restrict__ Iy_in = curr_in + comp;
+	const float* __restrict__ Iz_in = curr_in + 2 * comp;
+	float* __restrict__ Ix_out = curr_out;
+	float* __restrict__ Iy_out = curr_out + comp;
+	float* __restrict__ Iz_out = curr_out + 2 * comp;
+
+	size_t c = valid_v1 ? (((size_t)i_lo * ny + j) * nzp + k) : 0;
+	float v1x_p = 0.0f, v1y_p = 0.0f, v1z_p = 0.0f;
+	float i0x_p = 0.0f, i0y_p = 0.0f, i0z_p = 0.0f;
+	float i1x_pp = 0.0f, i1y_pp = 0.0f, i1z_pp = 0.0f;
+	float fv1x_p = 0.0f, fv1y_p = 0.0f, fv1z_p = 0.0f;
+	float fi1x_pp = 0.0f, fi1y_pp = 0.0f, fi1z_pp = 0.0f;
+	bool pml_p = false, pml_pp = false;
+	size_t fx_p = 0, pos_p = 0, comp_p = 0;
+	size_t fx_pp = 0, pos_pp = 0, comp_pp = 0;
+
+	if (valid_v1 && i_lo > 0)
+	{
+		const size_t c_init = c - plane;
+		i0y_p = Iy_in[c_init];
+		i0z_p = Iz_in[c_init];
+	}
+
+	for (unsigned i = i_lo; i <= i_loop_end; ++i, c += plane)
+	{
+		float v1x = 0.0f, v1y = 0.0f, v1z = 0.0f;
+		float i0x = 0.0f, i0y = 0.0f, i0z = 0.0f;
+		float fv1x = 0.0f, fv1y = 0.0f, fv1z = 0.0f;
+		bool pml_c = false;
+		size_t fx_c = 0, pos_c = 0, comp_c = 0;
+
+		if (i < nx && valid_v1)
+		{
+			float vv[3], vi[3];
+			load_coeff<C_V>(qv, c, comp, vv, vi);
+			i0x = Ix_in[c];
+			i0y = Iy_in[c];
+			i0z = Iz_in[c];
+			const float iy_im = (i == 0) ? i0y : i0y_p;
+			const float iz_im = (i == 0) ? i0z : i0z_p;
+			const float ix_jm = (j > 0) ? Ix_in[c - nzp] : i0x;
+			const float iz_jm = (j > 0) ? Iz_in[c - nzp] : i0z;
+			const float ix_km = (k > 0) ? Ix_in[c - 1] : 0.0f;
+			const float iy_km = (k > 0) ? Iy_in[c - 1] : 0.0f;
+			const float dx_i = i0z - iz_jm - i0y + iy_km;
+			const float dy_i = i0x - ix_km - i0z + iz_im;
+			const float dz_i = i0y - iy_im - i0x + ix_jm;
+			v1x = Vx_in[c];
+			v1y = Vy_in[c];
+			v1z = Vz_in[c];
+			pml_c = upml_locate_2(hv.geom, i, j, k, &fx_c, &pos_c, &comp_c);
+			if (!pml_c)
+			{
+				v1x = v1x * vv[0] + vi[0] * dx_i;
+				v1y = v1y * vv[1] + vi[1] * dy_i;
+				v1z = v1z * vv[2] + vi[2] * dz_i;
+			}
+			else
+			{
+				const size_t rv = hv.idx16 ? (size_t)static_cast<const unsigned short*>(hv.idx)[pos_c]
+										   : (size_t)static_cast<const unsigned*>(hv.idx)[pos_c];
+				const float* __restrict__ tv = hv.tab + 9 * rv;
+				const float fx = upml_pre(hv.flux_in, fx_c, tv[0], tv[3], v1x);
+				const float fy = upml_pre(hv.flux_in, fx_c + comp_c, tv[1], tv[4], v1y);
+				const float fz = upml_pre(hv.flux_in, fx_c + 2 * comp_c, tv[2], tv[5], v1z);
+				v1x = v1x * vv[0] + vi[0] * dx_i;
+				v1y = v1y * vv[1] + vi[1] * dy_i;
+				v1z = v1z * vv[2] + vi[2] * dz_i;
+				fv1x = v1x;
+				fv1y = v1y;
+				fv1z = v1z;
+				v1x = fx + tv[6] * v1x;
+				v1y = fy + tv[7] * v1y;
+				v1z = fz + tv[8] * v1z;
+			}
+		}
+
+		float i1x_p = 0.0f, i1y_p = 0.0f, i1z_p = 0.0f;
+		float fi1x_p = 0.0f, fi1y_p = 0.0f, fi1z_p = 0.0f;
+		if (i > i_lo && valid_i1)
+		{
+			const unsigned ip = i - 1;
+			const bool core_h = (ip + 1 < nx && j + 1 < ny);
+			i1x_p = i0x_p;
+			i1y_p = i0y_p;
+			i1z_p = i0z_p;
+			if (core_h || pml_p)
+			{
+				float ii[3] = {0.0f, 0.0f, 0.0f}, iv[3] = {0.0f, 0.0f, 0.0f};
+				float dx_v = 0.0f, dy_v = 0.0f, dz_v = 0.0f;
+				if (core_h)
+				{
+					const size_t c_prev = c - plane;
+					load_coeff<C_I>(qi, c_prev, comp, ii, iv);
+					const float vx_jp = s_Ax[ty + 1][tx];
+					const float vz_jp = s_Az[ty + 1][tx];
+					const float vx_kp = (k + 1 < nz) ? s_Ax[ty][tx + 1] : 0.0f;
+					const float vy_kp = (k + 1 < nz) ? s_Ay[ty][tx + 1] : 0.0f;
+					dx_v = v1z_p - vz_jp - v1y_p + vy_kp;
+					dy_v = v1x_p - vx_kp - v1z_p + v1z;
+					dz_v = v1y_p - v1y - v1x_p + vx_jp;
+				}
+				if (!pml_p)
+				{
+					i1x_p = i1x_p * ii[0] + iv[0] * dx_v;
+					i1y_p = i1y_p * ii[1] + iv[1] * dy_v;
+					i1z_p = i1z_p * ii[2] + iv[2] * dz_v;
+				}
+				else
+				{
+					const size_t ri = hi.idx16 ? (size_t)static_cast<const unsigned short*>(hi.idx)[pos_p]
+											   : (size_t)static_cast<const unsigned*>(hi.idx)[pos_p];
+					const float* __restrict__ ti = hi.tab + 9 * ri;
+					const float fx = upml_pre(hi.flux_in, fx_p, ti[0], ti[3], i1x_p);
+					const float fy = upml_pre(hi.flux_in, fx_p + comp_p, ti[1], ti[4], i1y_p);
+					const float fz = upml_pre(hi.flux_in, fx_p + 2 * comp_p, ti[2], ti[5], i1z_p);
+					if (core_h)
+					{
+						i1x_p = i1x_p * ii[0] + iv[0] * dx_v;
+						i1y_p = i1y_p * ii[1] + iv[1] * dy_v;
+						i1z_p = i1z_p * ii[2] + iv[2] * dz_v;
+					}
+					fi1x_p = i1x_p;
+					fi1y_p = i1y_p;
+					fi1z_p = i1z_p;
+					i1x_p = fx + ti[6] * i1x_p;
+					i1y_p = fy + ti[7] * i1y_p;
+					i1z_p = fz + ti[8] * i1z_p;
+				}
+			}
+		}
+
+		__syncthreads();
+
+		if (i > i_lo && valid_i1)
+		{
+			s_Ax[ty][tx] = i1x_p;
+			s_Ay[ty][tx] = i1y_p;
+			s_Az[ty][tx] = i1z_p;
+		}
+
+		__syncthreads();
+
+		float v2x_p = 0.0f, v2y_p = 0.0f, v2z_p = 0.0f;
+		if (i > i_lo && valid_v2)
+		{
+			const unsigned ip = i - 1;
+			if (ip >= i_act0)
+			{
+				const size_t c_prev = c - plane;
+				const bool write_v2 = active_jk && (ip < i_act1);
+				float vv[3], vi[3];
+				load_coeff<C_V>(qv, c_prev, comp, vv, vi);
+				const float iy_im = (ip == 0) ? i1y_p : i1y_pp;
+				const float iz_im = (ip == 0) ? i1z_p : i1z_pp;
+				const float ix_jm = (j > 0) ? s_Ax[ty - 1][tx] : i1x_p;
+				const float iz_jm = (j > 0) ? s_Az[ty - 1][tx] : i1z_p;
+				const float ix_km = (k > 0) ? s_Ax[ty][tx - 1] : 0.0f;
+				const float iy_km = (k > 0) ? s_Ay[ty][tx - 1] : 0.0f;
+				const float dx_i = i1z_p - iz_jm - i1y_p + iy_km;
+				const float dy_i = i1x_p - ix_km - i1z_p + iz_im;
+				const float dz_i = i1y_p - iy_im - i1x_p + ix_jm;
+				v2x_p = v1x_p;
+				v2y_p = v1y_p;
+				v2z_p = v1z_p;
+				if (!pml_p)
+				{
+					v2x_p = v2x_p * vv[0] + vi[0] * dx_i;
+					v2y_p = v2y_p * vv[1] + vi[1] * dy_i;
+					v2z_p = v2z_p * vv[2] + vi[2] * dz_i;
+				}
+				else
+				{
+					const size_t rv = hv.idx16 ? (size_t)static_cast<const unsigned short*>(hv.idx)[pos_p]
+											   : (size_t)static_cast<const unsigned*>(hv.idx)[pos_p];
+					const float* __restrict__ tv = hv.tab + 9 * rv;
+					const float fx = tv[0] * v2x_p - tv[3] * fv1x_p;
+					const float fy = tv[1] * v2y_p - tv[4] * fv1y_p;
+					const float fz = tv[2] * v2z_p - tv[5] * fv1z_p;
+					v2x_p = fv1x_p * vv[0] + vi[0] * dx_i;
+					v2y_p = fv1y_p * vv[1] + vi[1] * dy_i;
+					v2z_p = fv1z_p * vv[2] + vi[2] * dz_i;
+					upml_post(hv.flux_out, fx_p, fx, tv[6], v2x_p, write_v2);
+					upml_post(hv.flux_out, fx_p + comp_p, fy, tv[7], v2y_p, write_v2);
+					upml_post(hv.flux_out, fx_p + 2 * comp_p, fz, tv[8], v2z_p, write_v2);
+				}
+				if (write_v2)
+				{
+					Vx_out[c_prev] = v2x_p;
+					Vy_out[c_prev] = v2y_p;
+					Vz_out[c_prev] = v2z_p;
+				}
+			}
+		}
+
+		if (i >= i_act0 + 2 && active_jk)
+		{
+			const unsigned ipp = i - 2;
+			if (ipp < i_act1)
+			{
+				const size_t c_pp = c - 2 * plane;
+				const bool core_h = (ipp + 1 < nx && j + 1 < ny);
+				float ox = i1x_pp, oy = i1y_pp, oz = i1z_pp;
+				if (core_h || pml_pp)
+				{
+					float ii[3] = {0.0f, 0.0f, 0.0f}, iv[3] = {0.0f, 0.0f, 0.0f};
+					float dx_v = 0.0f, dy_v = 0.0f, dz_v = 0.0f;
+					if (core_h)
+					{
+						load_coeff<C_I>(qi, c_pp, comp, ii, iv);
+						const float v2x_pp = s_V2x[ty][tx];
+						const float v2y_pp = s_V2y[ty][tx];
+						const float v2z_pp = s_V2z[ty][tx];
+						const float vx_jp = s_V2x[ty + 1][tx];
+						const float vz_jp = s_V2z[ty + 1][tx];
+						const float vx_kp = (k + 1 < nz) ? s_V2x[ty][tx + 1] : 0.0f;
+						const float vy_kp = (k + 1 < nz) ? s_V2y[ty][tx + 1] : 0.0f;
+						dx_v = v2z_pp - vz_jp - v2y_pp + vy_kp;
+						dy_v = v2x_pp - vx_kp - v2z_pp + v2z_p;
+						dz_v = v2y_pp - v2y_p - v2x_pp + vx_jp;
+					}
+					if (!pml_pp)
+					{
+						ox = ox * ii[0] + iv[0] * dx_v;
+						oy = oy * ii[1] + iv[1] * dy_v;
+						oz = oz * ii[2] + iv[2] * dz_v;
+					}
+					else
+					{
+						const size_t ri = hi.idx16 ? (size_t)static_cast<const unsigned short*>(hi.idx)[pos_pp]
+												   : (size_t)static_cast<const unsigned*>(hi.idx)[pos_pp];
+						const float* __restrict__ ti = hi.tab + 9 * ri;
+						const float fx = ti[0] * ox - ti[3] * fi1x_pp;
+						const float fy = ti[1] * oy - ti[4] * fi1y_pp;
+						const float fz = ti[2] * oz - ti[5] * fi1z_pp;
+						ox = fi1x_pp;
+						oy = fi1y_pp;
+						oz = fi1z_pp;
+						if (core_h)
+						{
+							ox = ox * ii[0] + iv[0] * dx_v;
+							oy = oy * ii[1] + iv[1] * dy_v;
+							oz = oz * ii[2] + iv[2] * dz_v;
+						}
+						upml_post(hi.flux_out, fx_pp, fx, ti[6], ox, true);
+						upml_post(hi.flux_out, fx_pp + comp_pp, fy, ti[7], oy, true);
+						upml_post(hi.flux_out, fx_pp + 2 * comp_pp, fz, ti[8], oz, true);
+					}
+				}
+				Ix_out[c_pp] = ox;
+				Iy_out[c_pp] = oy;
+				Iz_out[c_pp] = oz;
+			}
+		}
+
+		__syncthreads();
+
+		if (i < nx && valid_v1)
+		{
+			s_Ax[ty][tx] = v1x;
+			s_Ay[ty][tx] = v1y;
+			s_Az[ty][tx] = v1z;
+		}
+		if (i > i_lo && valid_v2 && (i - 1) >= i_act0)
+		{
+			s_V2x[ty][tx] = v2x_p;
+			s_V2y[ty][tx] = v2y_p;
+			s_V2z[ty][tx] = v2z_p;
+		}
+
+		v1x_p = v1x;
+		v1y_p = v1y;
+		v1z_p = v1z;
+		i0x_p = i0x;
+		i0y_p = i0y;
+		i0z_p = i0z;
+		i1x_pp = i1x_p;
+		i1y_pp = i1y_p;
+		i1z_pp = i1z_p;
+		fv1x_p = fv1x;
+		fv1y_p = fv1y;
+		fv1z_p = fv1z;
+		fi1x_pp = fi1x_p;
+		fi1y_pp = fi1y_p;
+		fi1z_pp = fi1z_p;
+		pml_pp = pml_p;
+		fx_pp = fx_p;
+		pos_pp = pos_p;
+		comp_pp = comp_p;
+		pml_p = pml_c;
+		fx_p = fx_c;
+		pos_p = pos_c;
+		comp_p = comp_c;
+
+		if (i < i_loop_end)
+			__syncthreads();
+	}
+
+	if (i_act1 == nx && active_jk)
+	{
+		const size_t c_fin = c - 2 * plane;
+		float ox = i1x_pp, oy = i1y_pp, oz = i1z_pp;
+		if (pml_pp)
+		{
+			const size_t ri = hi.idx16 ? (size_t)static_cast<const unsigned short*>(hi.idx)[pos_pp]
+									   : (size_t)static_cast<const unsigned*>(hi.idx)[pos_pp];
+			const float* __restrict__ ti = hi.tab + 9 * ri;
+			const float fx = ti[0] * ox - ti[3] * fi1x_pp;
+			const float fy = ti[1] * oy - ti[4] * fi1y_pp;
+			const float fz = ti[2] * oz - ti[5] * fi1z_pp;
+			ox = fi1x_pp;
+			oy = fi1y_pp;
+			oz = fi1z_pp;
+			upml_post(hi.flux_out, fx_pp, fx, ti[6], ox, true);
+			upml_post(hi.flux_out, fx_pp + comp_pp, fy, ti[7], oy, true);
+			upml_post(hi.flux_out, fx_pp + 2 * comp_pp, fz, ti[8], oz, true);
+		}
+		Ix_out[c_fin] = ox;
+		Iy_out[c_fin] = oy;
+		Iz_out[c_fin] = oz;
+	}
+}
+
+// Direct z-slab fused 1-step kernel (zslab_args defined above).
 
 template <int C_V, int C_I, unsigned BX, unsigned BY>
 __global__ void __launch_bounds__(BX * BY)
@@ -985,6 +2066,37 @@ k_patch_curr(unsigned count, const unsigned* __restrict__ ci, const unsigned* __
 	curr_cell<C>(core, k, nz, c, plane, nzp, comp, curr_in, curr_out, volt, q, pml, h.flux_in, h.flux_out, u);
 }
 
+// Sparse PML-free voltage patch-up kernel: recomputes volt_out[c] from
+// volt_in[c] and curr (safe for volt_in == volt_out since CoreV reads volt
+// only at its own cell).
+template <int C>
+__global__ void __launch_bounds__(PATCH_BLOCK)
+k_patch_volt(unsigned count, const unsigned* __restrict__ ci, const unsigned* __restrict__ cj,
+			 const unsigned* __restrict__ ck, unsigned ny, unsigned nzp, size_t comp,
+			 const float* __restrict__ volt_in, float* __restrict__ volt_out,
+			 const float* __restrict__ curr, coeff_args q)
+{
+	const unsigned t = blockIdx.x * PATCH_BLOCK + threadIdx.x;
+	if (t >= count)
+		return;
+	const unsigned i = ci[t], j = cj[t], k = ck[t];
+	const size_t plane = (size_t)ny * nzp;
+	const size_t c = ((size_t)i * ny + j) * nzp + k;
+	float vv[3], vi[3];
+	load_coeff<C>(q, c, comp, vv, vi);
+	const size_t c_im = (i > 0) ? c - plane : c;
+	const size_t c_jm = (j > 0) ? c - nzp : c;
+	const float* __restrict__ Ix = curr;
+	const float* __restrict__ Iy = curr + comp;
+	const float* __restrict__ Iz = curr + 2 * comp;
+	const float Ix_km = (k > 0) ? Ix[c - 1] : 0.0f;
+	const float Iy_km = (k > 0) ? Iy[c - 1] : 0.0f;
+	const float ix = Ix[c], iy = Iy[c], iz = Iz[c];
+	volt_out[c] = volt_in[c] * vv[0] + vi[0] * (iz - Iz[c_jm] - iy + Iy_km);
+	volt_out[c + comp] = volt_in[c + comp] * vv[1] + vi[1] * (ix - Ix_km - iz + Iz[c_im]);
+	volt_out[c + 2 * comp] = volt_in[c + 2 * comp] * vv[2] + vi[2] * (iy - Iy[c_im] - ix + Ix[c_jm]);
+}
+
 inline gpuStream_t to_stream(gpu_stream_t s)
 {
 	return reinterpret_cast<gpuStream_t>(s);
@@ -1155,7 +2267,7 @@ size_t upml_bytes(size_t total, const upml_table t[2], bool db_volt, bool db_cur
 	const size_t ib1 = t[1].idx.size() * (t[1].idx16 ? sizeof(unsigned short) : sizeof(unsigned));
 	return flux_copies * total * sizeof(float) + ib0 + ib1
 		   + (t[0].rows.size() + t[1].rows.size()) * sizeof(float)
-		   + (total > 0 ? sizeof(upml_geom) : 0);
+		   + (total > 0 ? sizeof(upml_geom) + sizeof(zslab_args) : 0);
 }
 }
 
@@ -1176,12 +2288,17 @@ struct gpu_upml
 	void* d_idx[2];		// per half step, unsigned short or unsigned per cell
 	float* d_rows[2];	// per half step, the rows
 	upml_geom* d_geom;	// shared slab geometry on device
+	zslab_args* d_zslab;// direct z-slab descriptor on device
 	upml_half half_tmpl[2];	// precomputed kernel args (flux_in/out filled at launch)
 	fused_box interior;	// interior box for fused step
 	bool use_zslab;		// interior keeps z=[0..nz) contiguous with direct z-slab UPML
 	zslab_args zs_tmpl;	// precomputed z-slab descriptor (when use_zslab)
 	unsigned shell_n;	// 0..6 disjoint shell boxes covering the complement of interior
 	fused_box shell[6];
+	fused_box interior2;// interior box for 2-step fused kernel (T=2)
+	bool use_zslab2;	// interior2 uses direct z-slab UPML
+	unsigned shell2_n;	// 0..6 disjoint shell boxes for 2-step fused kernel
+	fused_box shell2[6];
 };
 
 size_t gpu_upml_bytes_needed_ex(unsigned count, const gpu_upml_slab* slabs,
@@ -1222,6 +2339,7 @@ void gpu_upml_destroy(gpu_upml* u)
 		gpu_free(u->d_rows[h]);
 	}
 	gpu_free(u->d_geom);
+	gpu_free(u->d_zslab);
 	delete u;
 }
 
@@ -1500,6 +2618,46 @@ gpu_upml* gpu_upml_create_ex(const gpu_core_grid& g, unsigned count, const gpu_u
 				u->interior = {0, 0, 0, 0, 0, 0};
 				add_shell(0, g.nx, 0, g.ny, 0, g.nz);
 			}
+		}
+
+		// Compute 2-step fused (T=2) interior and shell boxes: halo is -1 on
+		// lower faces and +2 on upper faces, so x/y interior shrinks by 1 on
+		// lower PML faces and 2 on upper PML faces.
+		u->use_zslab2 = false;
+		u->shell2_n = 0;
+		auto add_shell2 = [&](unsigned x0, unsigned x1, unsigned y0, unsigned y1, unsigned z0, unsigned z1) {
+			if (x0 < x1 && y0 < y1 && z0 < z1)
+				u->shell2[u->shell2_n++] = {x0, x1, y0, y1, z0, z1};
+		};
+		const unsigned fx0_2 = (lox > 0) ? (lox + 1) : 0;
+		const unsigned fx1_2 = (hix < g.nx) ? (hix >= 2 ? hix - 2 : 0) : g.nx;
+		const unsigned fy0_2 = (loy > 0) ? (loy + 1) : 0;
+		const unsigned fy1_2 = (hiy < g.ny) ? (hiy >= 2 ? hiy - 2 : 0) : g.ny;
+		if (z_ok && fx0_2 < fx1_2 && fy0_2 < fy1_2
+			&& (!has_z || (u->db_flux[0] && u->db_flux[1] && u->total <= 0xffffffffu)))
+		{
+			u->interior2 = {fx0_2, fx1_2, fy0_2, fy1_2, 0, g.nz};
+			u->use_zslab2 = has_z;
+			add_shell2(0, fx0_2, 0, g.ny, 0, g.nz);
+			add_shell2(fx1_2, g.nx, 0, g.ny, 0, g.nz);
+			add_shell2(fx0_2, fx1_2, 0, fy0_2, 0, g.nz);
+			add_shell2(fx0_2, fx1_2, fy1_2, g.ny, 0, g.nz);
+		}
+		else
+		{
+			u->interior2 = {0, 0, 0, 0, 0, 0};
+			add_shell2(0, g.nx, 0, g.ny, 0, g.nz);
+		}
+	}
+	if (u->total > 0)
+	{
+		bool zok = gpu_malloc((void**)&u->d_zslab, sizeof(zslab_args))
+				   && gpu_memcpy_h2d(u->d_zslab, &u->zs_tmpl, sizeof(zslab_args), stream)
+				   && gpu_stream_sync(stream);
+		if (!zok)
+		{
+			gpu_upml_destroy(u);
+			return NULL;
 		}
 	}
 	u->bytes = upml_bytes(u->total, t, double_buffer_volt, double_buffer_curr);
@@ -1920,6 +3078,141 @@ bool gpu_core_step_fused(const gpu_core_grid& g,
 										  volt_flux_phase, curr_flux_phase);
 }
 
+namespace
+{
+template <int C_V, int C_I, unsigned BX, unsigned BY>
+bool launch_fused2_shape(const gpu_core_grid& g, unsigned px, const float* volt_in, float* volt_out,
+						 const float* curr_in, float* curr_out, const coeff_args& qv, const coeff_args& qi,
+						 gpuStream_t st, const gpu_upml* upml, int vp, int cp)
+{
+	const unsigned BX_ACT = BX - 3;
+	const unsigned BY_ACT = BY - 3;
+	const size_t comp = (size_t)g.nx * g.ny * g.nzp;
+	const fused_box box = (upml && upml->count) ? upml->interior2 : fused_box{0, g.nx, 0, g.ny, 0, g.nz};
+	if (box.x0 < box.x1 && box.y0 < box.y1 && box.z0 < box.z1)
+	{
+		const dim3 block(BX, BY, 1);
+		const dim3 grid(((box.z1 - box.z0) + BX_ACT - 1) / BX_ACT,
+						((box.y1 - box.y0) + BY_ACT - 1) / BY_ACT,
+						((box.x1 - box.x0) + px - 1) / px);
+		if (upml && upml->use_zslab2)
+		{
+			const int vp_in = vp & 1;
+			const int vp_out = vp_in ^ 1;
+			const int cp_in = cp & 1;
+			const int cp_out = cp_in ^ 1;
+			k_step_fused2_box_z<C_V, C_I, BX, BY><<<grid, block, 0, st>>>(
+				g.nx, g.ny, g.nz, g.nzp, comp, px, box, upml->d_zslab,
+				upml->d_flux[0][vp_in], upml->d_flux[0][vp_out],
+				upml->d_flux[1][cp_in], upml->d_flux[1][cp_out],
+				volt_in, volt_out, curr_in, curr_out, qv, qi);
+		}
+		else
+		{
+			k_step_fused2_box<C_V, C_I, BX, BY><<<grid, block, 0, st>>>(
+				g.nx, g.ny, g.nz, g.nzp, comp, px, box, volt_in, volt_out, curr_in, curr_out, qv, qi);
+		}
+		if (!GPU_CHECK_LAUNCH())
+			return false;
+	}
+	if (upml && upml->count && upml->shell2_n > 0)
+	{
+		// On HIP (gfx1100), 64x16 fits both y-min/y-max PML_8 slabs (10-11 lines)
+		// in a single y-block (BY_ACT=13) with 0 spills; on CUDA, 64x8 avoids
+		// exceeding the 64-reg/thread cap at 1024 threads/block.
+#if defined(__HIPCC__)
+		const unsigned SBX = 64, SBY = 16, SPX = 12;
+#else
+		const unsigned SBX = 64, SBY = 8, SPX = 12;
+#endif
+		const unsigned SBX_ACT = SBX - 3, SBY_ACT = SBY - 3;
+		shell2_boxes sb;
+		memset(&sb, 0, sizeof(sb));
+		sb.count = upml->shell2_n;
+		unsigned acc = 0;
+		for (unsigned b = 0; b < upml->shell2_n; ++b)
+		{
+			const fused_box& bx = upml->shell2[b];
+			sb.box[b] = bx;
+			sb.gk[b] = ((bx.z1 - bx.z0) + SBX_ACT - 1) / SBX_ACT;
+			sb.gj[b] = ((bx.y1 - bx.y0) + SBY_ACT - 1) / SBY_ACT;
+			sb.gi[b] = ((bx.x1 - bx.x0) + SPX - 1) / SPX;
+			sb.off[b] = acc;
+			acc += sb.gi[b] * sb.gj[b] * sb.gk[b];
+		}
+		sb.off[sb.count] = acc;
+		if (acc > 0)
+		{
+			const dim3 sblock(SBX, SBY, 1);
+			const upml_half hv = upml_args(upml, 0, vp, true);
+			const upml_half hi = upml_args(upml, 1, cp, true);
+			k_step_fused2_shell<C_V, C_I, SBX, SBY><<<acc, sblock, 0, st>>>(
+				g.nx, g.ny, g.nz, g.nzp, comp, SPX, sb, hv, hi,
+				volt_in, volt_out, curr_in, curr_out, qv, qi);
+			if (!GPU_CHECK_LAUNCH())
+				return false;
+		}
+	}
+	return true;
+}
+
+template <int C_V, int C_I>
+bool launch_fused2(const gpu_core_grid& g, const float* volt_in, float* volt_out,
+				   const float* curr_in, float* curr_out, const coeff_args& qv, const coeff_args& qi,
+				   gpuStream_t st, const gpu_upml* upml, int vp, int cp)
+{
+	const unsigned px = 12u;
+#if defined(__HIPCC__)
+	// On gfx1100, 64x16 maximizes no-PML and short-z (<=128) PML_8 throughput;
+	// 64x12 gives higher occupancy and lower L1 pressure on taller z-PML grids (>128).
+	if (upml && upml->use_zslab2 && g.nz > 128u)
+		return launch_fused2_shape<C_V, C_I, 64, 12>(g, px, volt_in, volt_out, curr_in, curr_out, qv, qi, st, upml, vp, cp);
+	return launch_fused2_shape<C_V, C_I, 64, 16>(g, px, volt_in, volt_out, curr_in, curr_out, qv, qi, st, upml, vp, cp);
+#else
+	// On CUDA, keep threads/block <= 512 for UPML kernels (~74 regs/thread) and
+	// <= 768 for PML-free kernels (~46 regs/thread) to stay spill-free.
+	if (upml && upml->use_zslab2)
+		return launch_fused2_shape<C_V, C_I, 64, 8>(g, px, volt_in, volt_out, curr_in, curr_out, qv, qi, st, upml, vp, cp);
+	return launch_fused2_shape<C_V, C_I, 64, 12>(g, px, volt_in, volt_out, curr_in, curr_out, qv, qi, st, upml, vp, cp);
+#endif
+}
+}
+
+bool gpu_core_step_fused2(const gpu_core_grid& g,
+						  const float* volt_in, float* volt_out,
+						  const float* curr_in, float* curr_out,
+						  const gpu_core_coeff& c, gpu_stream_t stream,
+						  const gpu_upml* upml, int volt_flux_phase, int curr_flux_phase)
+{
+	if (!grid_ok(g) || !upml_matches(upml, g) || !coeff_ok(c)
+		|| !volt_in || !volt_out || !curr_in || !curr_out
+		|| volt_in == volt_out || curr_in == curr_out
+		|| (volt_flux_phase != 0 && volt_flux_phase != 1)
+		|| (curr_flux_phase != 0 && curr_flux_phase != 1)
+		|| (upml && upml->count && (!upml->db_flux[0] || !upml->db_flux[1])))
+		return GPU_CHECK(gpuErrorInvalidValue);
+	if (g.nx == 0 || g.ny == 0 || g.nz == 0)
+		return true;
+	coeff_args qv, qi;
+	const int mv = coeff_mode(c, 0, &qv);
+	const int mi = coeff_mode(c, 1, &qi);
+	gpuStream_t st = to_stream(stream);
+	if (mv == C_IDX16 && mi == C_IDX16)
+		return launch_fused2<C_IDX16, C_IDX16>(g, volt_in, volt_out, curr_in, curr_out, qv, qi, st, upml,
+											   volt_flux_phase, curr_flux_phase);
+	if (mv == C_IDX32 && mi == C_IDX32)
+		return launch_fused2<C_IDX32, C_IDX32>(g, volt_in, volt_out, curr_in, curr_out, qv, qi, st, upml,
+											   volt_flux_phase, curr_flux_phase);
+	if (mv == C_ARRAYS && mi == C_ARRAYS)
+		return launch_fused2<C_ARRAYS, C_ARRAYS>(g, volt_in, volt_out, curr_in, curr_out, qv, qi, st, upml,
+												 volt_flux_phase, curr_flux_phase);
+	if (mv == C_IDX16 && mi == C_IDX32)
+		return launch_fused2<C_IDX16, C_IDX32>(g, volt_in, volt_out, curr_in, curr_out, qv, qi, st, upml,
+											   volt_flux_phase, curr_flux_phase);
+	return launch_fused2<C_IDX32, C_IDX16>(g, volt_in, volt_out, curr_in, curr_out, qv, qi, st, upml,
+										   volt_flux_phase, curr_flux_phase);
+}
+
 struct gpu_dirty_curr
 {
 	unsigned count;
@@ -2025,6 +3318,38 @@ bool gpu_core_patch_curr(const gpu_core_grid& g, const gpu_dirty_curr* dirty,
 		return launch_patch_curr<C_ARRAYS>(g, dirty, curr_in, curr_out, volt, q, to_stream(stream), upml,
 										   curr_flux_phase);
 	}
+}
+
+bool gpu_core_patch_volt(const gpu_core_grid& g, const gpu_dirty_curr* dirty,
+						 const float* volt_in, float* volt_out, const float* curr,
+						 const gpu_core_coeff& c, gpu_stream_t stream)
+{
+	if (!dirty)
+		return true;
+	if (!grid_ok(g) || !coeff_ok(c) || !volt_in || !volt_out || !curr)
+		return GPU_CHECK(gpuErrorInvalidValue);
+	if (dirty->count == 0)
+		return true;
+	coeff_args q;
+	const size_t comp = (size_t)g.nx * g.ny * g.nzp;
+	const unsigned blocks = (dirty->count + PATCH_BLOCK - 1) / PATCH_BLOCK;
+	gpuStream_t st = to_stream(stream);
+	switch (coeff_mode(c, 0, &q))
+	{
+	case C_IDX32:
+		k_patch_volt<C_IDX32><<<blocks, PATCH_BLOCK, 0, st>>>(
+			dirty->count, dirty->d_ci, dirty->d_cj, dirty->d_ck, g.ny, g.nzp, comp, volt_in, volt_out, curr, q);
+		break;
+	case C_IDX16:
+		k_patch_volt<C_IDX16><<<blocks, PATCH_BLOCK, 0, st>>>(
+			dirty->count, dirty->d_ci, dirty->d_cj, dirty->d_ck, g.ny, g.nzp, comp, volt_in, volt_out, curr, q);
+		break;
+	default:
+		k_patch_volt<C_ARRAYS><<<blocks, PATCH_BLOCK, 0, st>>>(
+			dirty->count, dirty->d_ci, dirty->d_cj, dirty->d_ck, g.ny, g.nzp, comp, volt_in, volt_out, curr, q);
+		break;
+	}
+	return GPU_CHECK_LAUNCH();
 }
 
 // ---- benchmark helper -------------------------------------------------------------

@@ -311,6 +311,15 @@ bool gpu_core_step_fused(const gpu_core_grid& g,
 						 const gpu_core_coeff& c, gpu_stream_t stream,
 						 const gpu_upml* upml = 0, int volt_flux_phase = 0, int curr_flux_phase = 0);
 
+// 2-step temporally blocked fused E+H step (V^n, I^n -> V^{n+2}, I^{n+2}) in a
+// single VRAM sweep. Bitwise identical to two consecutive gpu_core_step_fused
+// calls.
+bool gpu_core_step_fused2(const gpu_core_grid& g,
+						  const float* volt_in, float* volt_out,
+						  const float* curr_in, float* curr_out,
+						  const gpu_core_coeff& c, gpu_stream_t stream,
+						  const gpu_upml* upml = 0, int volt_flux_phase = 0, int curr_flux_phase = 0);
+
 // Recomputes curr_out[cell] from curr_in[cell] and post-extension volt for a
 // sparse list of cell indices (i, j, k packed as (i*ny + j)*nzp + k). Used
 // after Apply2Voltages to patch H-cells adjacent to modified E-edges when
@@ -325,6 +334,12 @@ bool gpu_core_patch_curr(const gpu_core_grid& g, const gpu_dirty_curr* dirty,
 						 const float* curr_in, float* curr_out, const float* volt,
 						 const gpu_core_coeff& c, gpu_stream_t stream,
 						 const gpu_upml* upml = 0, int curr_flux_phase = 0);
+// Recomputes volt_out[cell] from volt_in[cell] and curr for a sparse list of
+// PML-free cells (volt_in == volt_out is safe because CoreV reads volt only at
+// its own cell). Used for causal light-cone replay in 2-step fused stepping.
+bool gpu_core_patch_volt(const gpu_core_grid& g, const gpu_dirty_curr* dirty,
+						 const float* volt_in, float* volt_out, const float* curr,
+						 const gpu_core_coeff& c, gpu_stream_t stream);
 
 // Benchmark helper (bench_core --stream): v[x] = v[x]*a[x] + b[x]*c[x] for
 // x < n, the core's memory traffic without its neighbour reads.

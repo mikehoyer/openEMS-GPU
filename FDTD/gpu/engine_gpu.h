@@ -54,6 +54,13 @@ public:
 	//! modify. Returns false if the extension is not compatible with fused
 	//! E+H stepping (in which case Engine_GPU falls back to split updates).
 	virtual bool CollectVoltEdges(std::vector<VoltEdge>& out) const {(void)out; return false;}
+	//! Append any extra voltage cells (dir ignored) read by
+	//! DoPreVoltageUpdates() or DoPostVoltageUpdates() beyond CollectVoltEdges().
+	//! Default: none.
+	virtual bool CollectVoltReadEdges(std::vector<VoltEdge>& out) const {(void)out; return true;}
+	//! Append every current edge (dir, x, y, z) that Apply2Current() may
+	//! modify. Default: none.
+	virtual bool CollectCurrEdges(std::vector<VoltEdge>& out) const {(void)out; return true;}
 
 protected:
 	Engine_GPU_Extension(Operator_Extension* op_ext) : Engine_Extension(op_ext), m_Eng_GPU(NULL) {}
@@ -202,11 +209,13 @@ public:
 	//! How the core E and H updates are stepped (OPENEMS_GPU_FUSED).
 	enum FusedMode
 	{
-		FUSED_AUTO,			//!< fuse E+H when cache-friendly and VRAM allows, the default
-		FUSED_ON,			//!< force fused E+H stepping
+		FUSED_AUTO,			//!< fuse E+H (2-step when eligible) when cache-friendly and VRAM allows, the default
+		FUSED_ON,			//!< force fused E+H stepping (2-step when eligible)
+		FUSED_ONE,			//!< force 1-step fused E+H stepping (no 2-step temporal blocking)
 		FUSED_OFF			//!< always run split UpdateVoltages + UpdateCurrents
 	};
 	bool FusedStepping() const {return m_fused;}
+	bool Fused2Stepping() const {return m_fused2;}
 
 	//! OPENEMS_GPU_FAULT=fd-vram: the FD dumps see no free device memory.
 	bool FaultFDVRAM() const {return m_fault_fd_vram;}
@@ -309,13 +318,30 @@ protected:
 	CoeffMode m_coeff_mode;
 	FusedMode m_fused_mode;
 	bool m_fused;			//!< fused E+H stepping is active
+	bool m_fused2;			//!< 2-step temporally blocked fused E+H stepping is active
 	bool m_dirty_in_upml;	//!< some dirty H-cell lies in a UPML slab (double-buffer curr flux)
 	int m_upml_vp;			//!< current UPML volt flux phase (0 or 1)
 	int m_upml_cp;			//!< current UPML curr flux phase (0 or 1)
 	gpu_dirty_curr* m_dirty_curr;	//!< dirty H-cells patched after Apply2Voltages (NULL: none)
+	gpu_dirty_curr* m_vneed1;		//!< 2-step causal light-cone: V-cells needed at t+1
+	gpu_dirty_curr* m_hneed1;		//!< 2-step causal light-cone: H-cells needed at t+1
+	gpu_dirty_curr* m_v2;			//!< 2-step causal light-cone: V-cells patched at t+2
+	gpu_dirty_curr* m_h2;			//!< 2-step causal light-cone: H-cells patched at t+2
+	bool m_has_ext2;				//!< true if any extension touches E or H during 2-step replay
 	std::vector<unsigned int> m_dirty_ci;	//!< host dirty H-cells until UploadExtensions
 	std::vector<unsigned int> m_dirty_cj;
 	std::vector<unsigned int> m_dirty_ck;
+	struct DirtyHostList
+	{
+		std::vector<unsigned int> ci, cj, ck;
+		void clear()
+		{
+			std::vector<unsigned int>().swap(ci);
+			std::vector<unsigned int>().swap(cj);
+			std::vector<unsigned int>().swap(ck);
+		}
+	};
+	DirtyHostList m_vneed1_h, m_hneed1_h, m_v2_h, m_h2_h;
 	std::vector<float> m_ctab_rows[2];			//!< host tables until the upload
 	std::vector<unsigned int> m_ctab_idx[2];	//!< host indices until the upload
 	size_t m_coeff_distinct[2];	//!< distinct sets found (or found before stopping)

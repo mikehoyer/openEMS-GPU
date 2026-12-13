@@ -209,10 +209,16 @@ Engine_GPU::Engine_GPU(const Operator_GPU* op) : Engine(op)
 	m_coeff_mode = COEFF_AUTO;
 	m_fused_mode = FUSED_AUTO;
 	m_fused = false;
+	m_fused2 = false;
 	m_dirty_in_upml = false;
 	m_upml_vp = 0;
 	m_upml_cp = 0;
 	m_dirty_curr = NULL;
+	m_vneed1 = NULL;
+	m_hneed1 = NULL;
+	m_v2 = NULL;
+	m_h2 = NULL;
+	m_has_ext2 = false;
 	m_energy = NULL;
 	m_upml = NULL;
 	m_last_energy[0] = m_last_energy[1] = 0;
@@ -284,6 +290,16 @@ void Engine_GPU::FreeDevice()
 	m_upml = NULL;
 	gpu_dirty_curr_destroy(m_dirty_curr);
 	m_dirty_curr = NULL;
+	gpu_dirty_curr_destroy(m_vneed1);
+	gpu_dirty_curr_destroy(m_hneed1);
+	gpu_dirty_curr_destroy(m_v2);
+	gpu_dirty_curr_destroy(m_h2);
+	m_vneed1 = m_hneed1 = m_v2 = m_h2 = NULL;
+	m_has_ext2 = false;
+	m_vneed1_h.clear();
+	m_hneed1_h.clear();
+	m_v2_h.clear();
+	m_h2_h.clear();
 	gpu_gather_destroy(m_gather);
 	m_gather = NULL;
 	for (int k = 0; k < 2; ++k)
@@ -297,6 +313,7 @@ void Engine_GPU::FreeDevice()
 	gpu_free(d_curr_alt);
 	d_volt = d_curr = d_volt_alt = d_curr_alt = NULL;
 	m_fused = false;
+	m_fused2 = false;
 	m_dirty_in_upml = false;
 	m_upml_vp = m_upml_cp = 0;
 	std::vector<unsigned int>().swap(m_dirty_ci);
@@ -411,11 +428,13 @@ bool Engine_GPU::ReadEnvironment(std::string& err)
 	m_fused_mode = FUSED_AUTO;
 	if (fused && std::string(fused) == "on")
 		m_fused_mode = FUSED_ON;
+	else if (fused && std::string(fused) == "1")
+		m_fused_mode = FUSED_ONE;
 	else if (fused && std::string(fused) == "off")
 		m_fused_mode = FUSED_OFF;
 	else if (fused && *fused && std::string(fused) != "auto")
 	{
-		err = std::string("OPENEMS_GPU_FUSED=") + fused + ": expected 'auto' (the default), 'on' or 'off'";
+		err = std::string("OPENEMS_GPU_FUSED=") + fused + ": expected 'auto' (the default), 'on', '1' or 'off'";
 		return false;
 	}
 
@@ -628,6 +647,7 @@ bool Engine_GPU::SetupDevice(std::string& err)
 	// double-buffered UPML volt flux, and dirty H-cell patching after
 	// Apply2Voltages).
 	m_fused = false;
+	m_fused2 = false;
 	m_dirty_in_upml = false;
 	m_dirty_ci.clear();
 	m_dirty_cj.clear();
@@ -693,7 +713,7 @@ bool Engine_GPU::SetupDevice(std::string& err)
 			const bool auto_ok = count_ok
 								 && (!compress || (m_coeff.rows[0] <= 524288u && m_coeff.rows[1] <= 524288u))
 								 && (keys.size() <= cells / 10);
-			if (m_fused_mode == FUSED_ON ? count_ok : auto_ok)
+			if ((m_fused_mode == FUSED_ON || m_fused_mode == FUSED_ONE) ? count_ok : auto_ok)
 			{
 				for (size_t q = 0; !dirty_upml && q < keys.size(); ++q)
 				{
@@ -749,8 +769,169 @@ bool Engine_GPU::SetupDevice(std::string& err)
 						m_dirty_cj[q] = (unsigned int)(xy % ny_s);
 						m_dirty_ci[q] = (unsigned int)(xy / ny_s);
 					}
+
+					// Try upgrading to 2-step temporal blocking (T=2) with exact
+					// causal light-cone replay when the light cone is small and
+					// disjoint from UPML slabs.
+					if (m_fused_mode != FUSED_ONE)
+					{
+						bool can_f2 = true;
+						std::vector<Engine_GPU_Extension::VoltEdge> cedges;
+						std::vector<Engine_GPU_Extension::VoltEdge> vread_edges;
+						for (size_t n = 0; can_f2 && n < m_Eng_exts.size(); ++n)
+						{
+							const Engine_GPU_Extension* ext = dynamic_cast<const Engine_GPU_Extension*>(m_Eng_exts[n]);
+							if (!ext || !ext->CollectCurrEdges(cedges) || !ext->CollectVoltReadEdges(vread_edges))
+								can_f2 = false;
+						}
+						if (can_f2)
+						{
+							auto pack_key = [&](unsigned int hi, unsigned int hj, unsigned int hk) -> unsigned long long {
+								return ((unsigned long long)hi * ny_s + hj) * nz_s + hk;
+							};
+							auto dedup = [](std::vector<unsigned long long>& v) {
+								std::sort(v.begin(), v.end());
+								v.erase(std::unique(v.begin(), v.end()), v.end());
+							};
+							auto in_any_slab = [&](const std::vector<unsigned long long>& v) -> bool {
+								if (slabs.empty())
+									return false;
+								for (size_t q = 0; q < v.size(); ++q)
+								{
+									const unsigned long long kk = v[q];
+									const unsigned int hk = (unsigned int)(kk % nz_s);
+									const unsigned long long xy = kk / nz_s;
+									const unsigned int hj = (unsigned int)(xy % ny_s);
+									const unsigned int hi = (unsigned int)(xy / ny_s);
+									for (size_t s = 0; s < slabs.size(); ++s)
+										if (hi >= slabs[s].start[0] && hi < slabs[s].start[0] + slabs[s].num[0]
+											&& hj >= slabs[s].start[1] && hj < slabs[s].start[1] + slabs[s].num[1]
+											&& hk >= slabs[s].start[2] && hk < slabs[s].start[2] + slabs[s].num[2])
+											return true;
+								}
+								return false;
+							};
+
+							std::vector<unsigned long long> h1_keys = keys;
+							for (size_t e = 0; e < cedges.size(); ++e)
+								h1_keys.push_back(pack_key(cedges[e].x, cedges[e].y, cedges[e].z));
+							dedup(h1_keys);
+
+							std::vector<unsigned long long> v2_keys;
+							v2_keys.reserve(edges.size() + h1_keys.size() * 4);
+							for (size_t e = 0; e < edges.size(); ++e)
+								v2_keys.push_back(pack_key(edges[e].x, edges[e].y, edges[e].z));
+							for (size_t q = 0; q < h1_keys.size(); ++q)
+							{
+								const unsigned long long kk = h1_keys[q];
+								const unsigned int hk = (unsigned int)(kk % nz_s);
+								const unsigned long long xy = kk / nz_s;
+								const unsigned int hj = (unsigned int)(xy % ny_s);
+								const unsigned int hi = (unsigned int)(xy / ny_s);
+								v2_keys.push_back(pack_key(hi, hj, hk));
+								if (hi + 1 < m_grid.nx)
+									v2_keys.push_back(pack_key(hi + 1, hj, hk));
+								if (hj + 1 < m_grid.ny)
+									v2_keys.push_back(pack_key(hi, hj + 1, hk));
+								if (hk + 1 < m_grid.nz)
+									v2_keys.push_back(pack_key(hi, hj, hk + 1));
+							}
+							dedup(v2_keys);
+
+							std::vector<unsigned long long> h2_keys = h1_keys;
+							std::vector<unsigned long long> hneed1_keys = h1_keys;
+							h2_keys.reserve(h1_keys.size() + v2_keys.size() * 4);
+							hneed1_keys.reserve(h1_keys.size() + v2_keys.size() * 4);
+							for (size_t q = 0; q < v2_keys.size(); ++q)
+							{
+								const unsigned long long kk = v2_keys[q];
+								const unsigned int vk = (unsigned int)(kk % nz_s);
+								const unsigned long long xy = kk / nz_s;
+								const unsigned int vj = (unsigned int)(xy % ny_s);
+								const unsigned int vi = (unsigned int)(xy / ny_s);
+								auto push_h = [&](unsigned int hi, unsigned int hj, unsigned int hk) {
+									const unsigned long long k2 = pack_key(hi, hj, hk);
+									hneed1_keys.push_back(k2);
+									if (hi + 1 < m_grid.nx && hj + 1 < m_grid.ny)
+										h2_keys.push_back(k2);
+								};
+								push_h(vi, vj, vk);
+								if (vi > 0)
+									push_h(vi - 1, vj, vk);
+								if (vj > 0)
+									push_h(vi, vj - 1, vk);
+								if (vk > 0)
+									push_h(vi, vj, vk - 1);
+							}
+							dedup(h2_keys);
+							dedup(hneed1_keys);
+
+							std::vector<unsigned long long> vneed1_keys = v2_keys;
+							vneed1_keys.reserve(v2_keys.size() + vread_edges.size() + hneed1_keys.size() * 4);
+							for (size_t e = 0; e < vread_edges.size(); ++e)
+								vneed1_keys.push_back(pack_key(vread_edges[e].x, vread_edges[e].y, vread_edges[e].z));
+							for (size_t q = 0; q < hneed1_keys.size(); ++q)
+							{
+								const unsigned long long kk = hneed1_keys[q];
+								const unsigned int hk = (unsigned int)(kk % nz_s);
+								const unsigned long long xy = kk / nz_s;
+								const unsigned int hj = (unsigned int)(xy % ny_s);
+								const unsigned int hi = (unsigned int)(xy / ny_s);
+								vneed1_keys.push_back(pack_key(hi, hj, hk));
+								if (hi + 1 < m_grid.nx)
+									vneed1_keys.push_back(pack_key(hi + 1, hj, hk));
+								if (hj + 1 < m_grid.ny)
+									vneed1_keys.push_back(pack_key(hi, hj + 1, hk));
+								if (hk + 1 < m_grid.nz)
+									vneed1_keys.push_back(pack_key(hi, hj, hk + 1));
+							}
+							dedup(vneed1_keys);
+
+							const size_t lim = cells / 10;
+							const bool cone_ok = vneed1_keys.size() <= lim && hneed1_keys.size() <= lim
+												 && vneed1_keys.size() <= std::numeric_limits<unsigned int>::max()
+												 && hneed1_keys.size() <= std::numeric_limits<unsigned int>::max()
+												 && !in_any_slab(vneed1_keys) && !in_any_slab(hneed1_keys);
+							if (cone_ok)
+							{
+								size_t extra_curr_flux = 0;
+								if (!slabs.empty() && !dirty_upml)
+									for (size_t s = 0; s < slabs.size(); ++s)
+										extra_curr_flux += (size_t)3 * slabs[s].num[0] * slabs[s].num[1]
+														   * slabs[s].num[2] * sizeof(float);
+								const size_t cone_bytes =
+									(vneed1_keys.size() + hneed1_keys.size() + v2_keys.size() + h2_keys.size()) * 3
+									* sizeof(unsigned int);
+								const size_t extra_f2 = extra_curr_flux + cone_bytes;
+								if (extra_f2 <= std::numeric_limits<size_t>::max() - need_f
+									&& need_f + extra_f2 <= free_b - reserve)
+								{
+									m_fused2 = true;
+									m_has_ext2 = !edges.empty() || !cedges.empty();
+									upml_need += extra_curr_flux;
+									auto unpack = [&](const std::vector<unsigned long long>& src, DirtyHostList& dst) {
+										dst.ci.resize(src.size());
+										dst.cj.resize(src.size());
+										dst.ck.resize(src.size());
+										for (size_t q = 0; q < src.size(); ++q)
+										{
+											const unsigned long long kk = src[q];
+											dst.ck[q] = (unsigned int)(kk % nz_s);
+											const unsigned long long xy = kk / nz_s;
+											dst.cj[q] = (unsigned int)(xy % ny_s);
+											dst.ci[q] = (unsigned int)(xy / ny_s);
+										}
+									};
+									unpack(vneed1_keys, m_vneed1_h);
+									unpack(hneed1_keys, m_hneed1_h);
+									unpack(v2_keys, m_v2_h);
+									unpack(h2_keys, m_h2_h);
+								}
+							}
+						}
+					}
 				}
-				else if (m_fused_mode == FUSED_ON)
+				else if (m_fused_mode == FUSED_ON || m_fused_mode == FUSED_ONE)
 				{
 					err = "OPENEMS_GPU_FUSED=on: the model needs " + gib(need_f) + " of device memory, device "
 						  + std::to_string(dev) + " has " + gib(free_b) + " free";
@@ -761,7 +942,11 @@ bool Engine_GPU::SetupDevice(std::string& err)
 	}
 
 	const size_t field_copies = m_fused ? 4 : 2;
-	const size_t dirty_need = m_fused ? m_dirty_ci.size() * 3 * sizeof(unsigned int) : 0;
+	const size_t dirty_need = m_fused
+								  ? (m_dirty_ci.size() + m_vneed1_h.ci.size() + m_hneed1_h.ci.size()
+									 + m_v2_h.ci.size() + m_h2_h.ci.size())
+										* 3 * sizeof(unsigned int)
+								  : 0;
 	size_t need = field_copies * array_bytes + coeff_bytes;
 	overflow = overflow || (upml_need == std::numeric_limits<size_t>::max())
 			   || (upml_need > std::numeric_limits<size_t>::max() - need)
@@ -935,7 +1120,8 @@ bool Engine_GPU::UploadExtensions(std::string& err)
 	}
 
 	// The UPML slabs of all faces go to the core kernels together.
-	m_upml = Engine_GPU_Ext_UPML::Upload(m_Eng_exts, m_grid, m_stream, err, m_fused, m_fused && m_dirty_in_upml);
+	const bool upml_db_curr = m_fused && (m_dirty_in_upml || m_fused2);
+	m_upml = Engine_GPU_Ext_UPML::Upload(m_Eng_exts, m_grid, m_stream, err, m_fused, upml_db_curr);
 	if (!m_upml && !err.empty())
 		return false;
 	m_device_bytes += gpu_upml_device_bytes(m_upml);
@@ -950,9 +1136,31 @@ bool Engine_GPU::UploadExtensions(std::string& err)
 		}
 		m_device_bytes += gpu_dirty_curr_device_bytes(m_dirty_curr);
 	}
+	if (m_fused2)
+	{
+		auto upload_list = [&](DirtyHostList& src, gpu_dirty_curr*& dst) -> bool {
+			if (src.ci.empty())
+				return true;
+			dst = gpu_dirty_curr_create((unsigned)src.ci.size(), src.ci.data(), src.cj.data(), src.ck.data(), m_stream);
+			if (!dst)
+				return false;
+			m_device_bytes += gpu_dirty_curr_device_bytes(dst);
+			return true;
+		};
+		if (!upload_list(m_vneed1_h, m_vneed1) || !upload_list(m_hneed1_h, m_hneed1)
+			|| !upload_list(m_v2_h, m_v2) || !upload_list(m_h2_h, m_h2))
+		{
+			err = std::string("uploading the 2-step causal light-cone lists failed: ") + gpu_status_message();
+			return false;
+		}
+	}
 	std::vector<unsigned int>().swap(m_dirty_ci);
 	std::vector<unsigned int>().swap(m_dirty_cj);
 	std::vector<unsigned int>().swap(m_dirty_ck);
+	m_vneed1_h.clear();
+	m_hneed1_h.clear();
+	m_v2_h.clear();
+	m_h2_h.clear();
 	if (m_upml && g_settings.GetVerboseLevel() > 0)
 		cout << "GPU engine: UPML: " << gpu_upml_count(m_upml) << " slabs fused into the core updates, "
 			 << gib(gpu_upml_device_bytes(m_upml)) << " (" << gpu_upml_rows(m_upml, 0) << " + "
@@ -963,8 +1171,17 @@ bool Engine_GPU::UploadExtensions(std::string& err)
 		const gpu_core_launch l = gpu_core_get_launch(&src);
 		cout << "GPU engine: core launch shape " << l.bx << "x" << l.by << " (" << src << ")" << endl;
 		if (m_fused)
+		{
 			cout << "GPU engine: fused E+H stepping active (" << gpu_dirty_curr_count(m_dirty_curr)
-				 << " dirty H-cells" << (m_dirty_in_upml ? ", double-buffered UPML curr flux" : "") << ")" << endl;
+				 << " dirty H-cells";
+			if (m_fused2)
+				cout << ", 2-step temporal blocking: light-cone V1=" << gpu_dirty_curr_count(m_vneed1)
+					 << " H1=" << gpu_dirty_curr_count(m_hneed1) << " V2=" << gpu_dirty_curr_count(m_v2)
+					 << " H2=" << gpu_dirty_curr_count(m_h2);
+			if (upml_db_curr)
+				cout << ", double-buffered UPML curr flux";
+			cout << ")" << endl;
+		}
 	}
 	return true;
 }
@@ -986,9 +1203,90 @@ bool Engine_GPU::IterateTS(unsigned int iterTS)
 
 	if (m_fused)
 	{
-		for (unsigned int n = 0; n < iterTS && !m_failed; ++n)
+		const bool upml_db_curr = m_dirty_in_upml || m_fused2;
+		for (unsigned int n = 0; n < iterTS && !m_failed;)
 		{
 			unsigned int ts = numTS;
+			if (m_fused2 && (iterTS - n >= 2) && (long long)numTS != m_fault_ts && (long long)(numTS + 1) != m_fault_ts)
+			{
+				// 2-step temporally blocked fused E+H pair (ts, ts+1) with exact
+				// causal light-cone replay for extensions.
+				if (m_has_ext2)
+					DoPreVoltageUpdates();
+				if (!m_failed)
+				{
+					if (!gpu_core_step_fused2(m_grid, d_volt, d_volt_alt, d_curr, d_curr_alt, m_coeff, m_stream,
+											  m_upml, m_upml_vp, m_upml_cp))
+						Fail(std::string("fused2 core step: ") + gpu_status_message());
+				}
+				if (!m_failed && m_has_ext2)
+				{
+					// Replay step ts in-place on d_volt[V_need_1] and d_curr[H_need_1]
+					if (m_vneed1 && !gpu_core_patch_volt(m_grid, m_vneed1, d_volt, d_volt, d_curr, m_coeff, m_stream))
+						Fail(std::string("fused2 V1 patch: ") + gpu_status_message());
+					if (!m_failed)
+					{
+						DoPostVoltageUpdates();
+						Apply2Voltages();
+					}
+					if (!m_failed && m_hneed1
+						&& !gpu_core_patch_curr(m_grid, m_hneed1, d_curr, d_curr, d_volt, m_coeff, m_stream, NULL, 0))
+						Fail(std::string("fused2 H1 patch: ") + gpu_status_message());
+					if (!m_failed)
+						Apply2Current();
+					// Replay step ts+1 onto d_volt_alt[V_2] and d_curr_alt[H_2]
+					if (!m_failed)
+					{
+						++numTS;
+						DoPreVoltageUpdates();
+					}
+					if (!m_failed && m_v2
+						&& !gpu_core_patch_volt(m_grid, m_v2, d_volt, d_volt_alt, d_curr, m_coeff, m_stream))
+						Fail(std::string("fused2 V2 patch: ") + gpu_status_message());
+					if (!m_failed)
+					{
+						std::swap(d_volt, d_volt_alt);
+						DoPostVoltageUpdates();
+						Apply2Voltages();
+					}
+					if (!m_failed && m_h2
+						&& !gpu_core_patch_curr(m_grid, m_h2, d_curr, d_curr_alt, d_volt, m_coeff, m_stream, NULL, 0))
+						Fail(std::string("fused2 H2 patch: ") + gpu_status_message());
+					if (!m_failed)
+					{
+						std::swap(d_curr, d_curr_alt);
+						Apply2Current();
+					}
+					if (!m_failed)
+					{
+						if (m_upml)
+						{
+							m_upml_vp ^= 1;
+							m_upml_cp ^= 1;
+						}
+						++numTS;
+						n += 2;
+					}
+					else
+						numTS = ts;
+				}
+				else if (!m_failed)
+				{
+					std::swap(d_volt, d_volt_alt);
+					std::swap(d_curr, d_curr_alt);
+					if (m_upml)
+					{
+						m_upml_vp ^= 1;
+						m_upml_cp ^= 1;
+					}
+					numTS += 2;
+					n += 2;
+				}
+				else
+					numTS = ts;
+				continue;
+			}
+
 			DoPreVoltageUpdates();
 			if (!m_failed && (long long)numTS == m_fault_ts)
 			{
@@ -1021,7 +1319,7 @@ bool Engine_GPU::IterateTS(unsigned int iterTS)
 				else
 				{
 					std::swap(d_curr, d_curr_alt);
-					if (m_upml && m_dirty_in_upml)
+					if (m_upml && upml_db_curr)
 						m_upml_cp ^= 1;
 				}
 			}
@@ -1030,7 +1328,10 @@ bool Engine_GPU::IterateTS(unsigned int iterTS)
 			if (m_failed)
 				numTS = ts;
 			else
+			{
 				++numTS;
+				++n;
+			}
 		}
 		return ChunkEnd();
 	}

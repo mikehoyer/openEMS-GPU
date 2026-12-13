@@ -104,6 +104,33 @@ bool Engine_GPU_Ext_Mur::CollectVoltEdges(std::vector<VoltEdge>& out) const
 	return true;
 }
 
+bool Engine_GPU_Ext_Mur::CollectVoltReadEdges(std::vector<VoltEdge>& out) const
+{
+	// DoPreVoltageUpdates / DoPostVoltageUpdates read the neighbour line
+	// m_LineNr_Shift; include every cell on that plane so 2-step light-cone
+	// replay always computes V^1 there (including grid boundary corners).
+	const unsigned int ny = (unsigned int)m_Op_mur->m_ny;
+	const unsigned int nyP = (unsigned int)m_Op_mur->m_nyP;
+	const unsigned int nyPP = (unsigned int)m_Op_mur->m_nyPP;
+	const unsigned int shift = (unsigned int)m_Op_mur->m_LineNr_Shift;
+	const unsigned int n0 = m_Op_mur->m_numLines[0];
+	const unsigned int n1 = m_Op_mur->m_numLines[1];
+	out.reserve(out.size() + (size_t)n0 * n1);
+	unsigned int pos[3] = {0, 0, 0};
+	pos[ny] = shift;
+	for (unsigned int a = 0; a < n0; ++a)
+	{
+		pos[nyP] = a;
+		for (unsigned int b = 0; b < n1; ++b)
+		{
+			pos[nyPP] = b;
+			VoltEdge e = {nyP, pos[0], pos[1], pos[2]};
+			out.push_back(e);
+		}
+	}
+	return true;
+}
+
 bool Engine_GPU_Ext_Mur::Upload(std::string& err)
 {
 	FreeDevice();

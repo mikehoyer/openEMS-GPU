@@ -175,7 +175,7 @@ int main(int argc, char* argv[])
 	unsigned nx = 256, ny = 256, nz = 192, steps = 500, repeat = 5, pml = 0;
 	bool use_pml = false;
 	std::string axes = "xyz";
-	bool sweep = false, stream = false, fused = false;
+	bool sweep = false, stream = false, fused = false, fused2 = false;
 	gpu_core_launch launch = {0, 0};
 	unsigned long table = 0;
 	std::string order = "linear";
@@ -206,6 +206,8 @@ int main(int argc, char* argv[])
 			stream = true;
 		else if (!strcmp(argv[n], "--fused"))
 			fused = true;
+		else if (!strcmp(argv[n], "--fused2"))
+			fused2 = true;
 		else if (!strcmp(argv[n], "--table") && n + 1 < argc)
 			table = strtoul(argv[++n], NULL, 10);
 		else if (!strcmp(argv[n], "--order") && n + 1 < argc
@@ -259,13 +261,13 @@ int main(int argc, char* argv[])
 		std::vector<gpu_upml_slab> slabs = pml_slabs(g, pml, axes, store);
 		for (size_t s = 0; s < slabs.size(); ++s)
 			pml_cells += (double)slabs[s].num[0] * slabs[s].num[1] * slabs[s].num[2];
-		const size_t ub = gpu_upml_bytes_needed_ex((unsigned)slabs.size(), slabs.data(), fused, false);
+		const size_t ub = gpu_upml_bytes_needed_ex((unsigned)slabs.size(), slabs.data(), fused || fused2, fused2);
 		if (6 * bytes + ub + ((size_t)512 << 20) > free_b)
 		{
 			printf("FAIL: needs %zu MiB, %zu MiB free\n", (6 * bytes + ub) >> 20, free_b >> 20);
 			return 1;
 		}
-		upml = gpu_upml_create_ex(g, (unsigned)slabs.size(), slabs.data(), fused, false, 0);
+		upml = gpu_upml_create_ex(g, (unsigned)slabs.size(), slabs.data(), fused || fused2, fused2, 0);
 		if (!upml)
 		{
 			printf("FAIL: gpu_upml_create: %s\n", gpu_status_message());
@@ -367,7 +369,7 @@ int main(int argc, char* argv[])
 				   "neighbours)\n", bs * 1e3, cells / bs / 1e9, cells * 120 / bs / 1e9);
 	}
 
-	if (ok && fused)
+	if (ok && (fused || fused2))
 	{
 		float* d_v_alt = 0;
 		float* d_c_alt = 0;
@@ -376,19 +378,24 @@ int main(int argc, char* argv[])
 			 && gpu_stream_sync(s);
 		double best_f = 1e30;
 		std::vector<double> fruns;
-		int vp = 0;
+		int vp = 0, cp = 0;
+		const unsigned calls = fused2 ? (steps + 1) / 2 : steps;
+		const unsigned eff_steps = fused2 ? calls * 2 : steps;
 		for (unsigned r = 0; ok && r <= repeat; ++r)
 		{
 			double t0 = now();
-			for (unsigned n = 0; ok && n < steps; ++n)
+			for (unsigned n = 0; ok && n < calls; ++n)
 			{
-				ok = gpu_core_step_fused(g, d[0], d_v_alt, d[1], d_c_alt, cf, s, upml, vp, 0);
+				ok = fused2 ? gpu_core_step_fused2(g, d[0], d_v_alt, d[1], d_c_alt, cf, s, upml, vp, cp)
+							: gpu_core_step_fused(g, d[0], d_v_alt, d[1], d_c_alt, cf, s, upml, vp, 0);
 				std::swap(d[0], d_v_alt);
 				std::swap(d[1], d_c_alt);
 				vp ^= 1;
+				if (fused2)
+					cp ^= 1;
 			}
 			ok = ok && gpu_stream_sync(s);
-			double t = (now() - t0) / steps;
+			double t = (now() - t0) / eff_steps;
 			if (r > 0)
 			{
 				best_f = std::min(best_f, t);
@@ -399,18 +406,20 @@ int main(int argc, char* argv[])
 		gpu_free(d_c_alt);
 		if (!ok)
 		{
-			printf("FAIL: fused: %s\n", gpu_status_message());
+			printf("FAIL: %s: %s\n", fused2 ? "fused2" : "fused", gpu_status_message());
 			return 1;
 		}
 		std::sort(fruns.begin(), fruns.end());
 		const double med = fruns[fruns.size() / 2];
 		const double up = 26 * pml_cells / cells;
-		const double core_b = table ? (48 + 2 * (idx16 ? 2 : 4)) : 96;
-		const double bpc = core_b + 2 * up;
-		printf("fused step best %8.3f ms  %6.2f Gcell/s  %6.1f GB/s effective (%.1f B per cell-step)\n",
+		const double core_b = (table ? (48 + 2 * (idx16 ? 2 : 4)) : 96) / (fused2 ? 2.0 : 1.0);
+		const double bpc = core_b + (fused2 ? up : 2 * up);
+		printf("%s best %8.3f ms  %6.2f Gcell/s  %6.1f GB/s effective (%.1f B per cell-step)\n",
+			   fused2 ? "fused2 step" : "fused step ",
 			   best_f * 1e3, cells / best_f / 1e9, cells * bpc / best_f / 1e9, bpc);
-		printf("fused step median of %u runs x %u steps: %.3f ms, %.2f Gcell/s, %.1f GB/s\n",
-			   repeat, steps, med * 1e3, cells / med / 1e9, cells * bpc / med / 1e9);
+		printf("%s median of %u runs x %u steps: %.3f ms, %.2f Gcell/s, %.1f GB/s\n",
+			   fused2 ? "fused2 step" : "fused step ",
+			   repeat, eff_steps, med * 1e3, cells / med / 1e9, cells * bpc / med / 1e9);
 		for (int a = 0; a < 6; ++a)
 			gpu_free(d[a]);
 		gpu_upml_destroy(upml);

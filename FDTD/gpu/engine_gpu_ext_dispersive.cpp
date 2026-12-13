@@ -18,6 +18,7 @@
 #include "engine_gpu_ext_dispersive.h"
 #include "tools/global.h"
 
+#include <cmath>
 #include <iostream>
 #include <vector>
 
@@ -95,7 +96,7 @@ bool Engine_GPU_Ext_Dispersive::CollectVoltEdges(std::vector<VoltEdge>& out) con
 			{
 				const float vi = op->v_int_ADE[o][n][i];
 				const float ve = op->v_ext_ADE[o][n][i];
-				if (!pole && vi == 1.0f && ve == 0.0f)
+				if (!pole && ve == 0.0f && !std::signbit(ve) && vi >= 0.0f && !std::signbit(vi) && std::isfinite(vi))
 					continue;
 				VoltEdge e = {n, pos[0][i], pos[1][i], pos[2][i]};
 				out.push_back(e);
@@ -163,7 +164,7 @@ bool Engine_GPU_Ext_Dispersive::Upload(std::string& err)
 				const float ve = op->v_ext_ADE[o][n][i];
 				// Inactive component (e.g. normal component of a 2D conducting sheet):
 				// volt_ADE starts at +0 and stays +0 forever, and V - (+0) == V bit for bit.
-				if (!pole && vi == 1.0f && ve == 0.0f)
+				if (!pole && ve == 0.0f && !std::signbit(ve) && vi >= 0.0f && !std::signbit(vi) && std::isfinite(vi))
 					continue;
 				target.push_back(gpu_core_index(g, n, x, y, z));
 				v_int.push_back(vi);

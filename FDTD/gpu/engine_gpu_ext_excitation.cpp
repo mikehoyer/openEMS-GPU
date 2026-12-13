@@ -80,6 +80,19 @@ bool Engine_GPU_Ext_Excitation::CollectVoltEdges(std::vector<VoltEdge>& out) con
 	return true;
 }
 
+bool Engine_GPU_Ext_Excitation::CollectCurrEdges(std::vector<VoltEdge>& out) const
+{
+	const unsigned int count = m_Op_Exc->Curr_Count;
+	out.reserve(out.size() + count);
+	for (unsigned int n = 0; n < count; ++n)
+	{
+		VoltEdge e = {m_Op_Exc->Curr_dir[n], m_Op_Exc->Curr_index[0][n], m_Op_Exc->Curr_index[1][n],
+					  m_Op_Exc->Curr_index[2][n]};
+		out.push_back(e);
+	}
+	return true;
+}
+
 namespace
 {
 gpu_exc_list* upload(const gpu_core_grid& g, unsigned int count, unsigned int* const index[3],

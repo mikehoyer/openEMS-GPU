@@ -375,15 +375,17 @@ struct Variant
 	const char* name;
 	int coeff;			// 0 arrays, 32 or 16: compressed with that index width
 	gpu_core_launch launch;
-	bool fused;
+	int fused;			// 0 split, 1 fused (T=1), 2 fused2 (T=2)
 };
 static const Variant VARIANTS[] = {
-	{"coefficient arrays, default launch", 0, {0, 0}, false},
-	{"coefficient arrays, launch 64x4", 0, {64, 4}, false},
-	{"compressed 32-bit, launch 128x2", 32, {128, 2}, false},
-	{"compressed 16-bit, launch 16x16", 16, {16, 16}, false},
-	{"fused compressed 16-bit", 16, {0, 0}, true},
-	{"fused arrays", 0, {0, 0}, true},
+	{"coefficient arrays, default launch", 0, {0, 0}, 0},
+	{"coefficient arrays, launch 64x4", 0, {64, 4}, 0},
+	{"compressed 32-bit, launch 128x2", 32, {128, 2}, 0},
+	{"compressed 16-bit, launch 16x16", 16, {16, 16}, 0},
+	{"fused compressed 16-bit", 16, {0, 0}, 1},
+	{"fused arrays", 0, {0, 0}, 1},
+	{"fused2 compressed 16-bit", 16, {0, 0}, 2},
+	{"fused2 arrays", 0, {0, 0}, 2},
 };
 
 static void run_case(const Case& cs, unsigned steps, uint64_t seed, bool ftz, const Variant& var)
@@ -516,11 +518,13 @@ static void run_case(const Case& cs, unsigned steps, uint64_t seed, bool ftz, co
 		desc[s].iifo = &b.iifo[0];
 		desc[s].iifn = &b.iifn[0];
 	}
-	size_t upml_bytes = var.fused ? gpu_upml_bytes_needed_ex((unsigned)desc.size(), desc.data(), true, false)
-								  : gpu_upml_bytes_needed((unsigned)desc.size(), desc.data());
-	if ((var.fused ? 8 : 6) * bytes + upml_bytes + ((size_t)256 << 20) > free_b)
+	const bool is_fused = var.fused > 0;
+	const bool is_fused2 = var.fused == 2;
+	size_t upml_bytes = is_fused ? gpu_upml_bytes_needed_ex((unsigned)desc.size(), desc.data(), true, is_fused2)
+								 : gpu_upml_bytes_needed((unsigned)desc.size(), desc.data());
+	if ((is_fused ? 8 : 6) * bytes + upml_bytes + ((size_t)256 << 20) > free_b)
 	{
-		CHECK(false, "case needs %zu MiB, only %zu MiB free", ((var.fused ? 8 : 6) * bytes + upml_bytes) >> 20,
+		CHECK(false, "case needs %zu MiB, only %zu MiB free", ((is_fused ? 8 : 6) * bytes + upml_bytes) >> 20,
 			  free_b >> 20);
 		return;
 	}
@@ -528,17 +532,17 @@ static void run_case(const Case& cs, unsigned steps, uint64_t seed, bool ftz, co
 	float *d_volt = 0, *d_curr = 0, *d_volt_alt = 0, *d_curr_alt = 0, *d_vv = 0, *d_vi = 0, *d_ii = 0, *d_iv = 0;
 	gpu_stream_t st = 0;
 	bool ok = gpu_stream_create(&st) && gpu_malloc((void**)&d_volt, bytes) && gpu_malloc((void**)&d_curr, bytes)
-			  && (!var.fused || (gpu_malloc((void**)&d_volt_alt, bytes) && gpu_malloc((void**)&d_curr_alt, bytes)))
+			  && (!is_fused || (gpu_malloc((void**)&d_volt_alt, bytes) && gpu_malloc((void**)&d_curr_alt, bytes)))
 			  && gpu_malloc((void**)&d_vv, bytes) && gpu_malloc((void**)&d_vi, bytes)
 			  && gpu_malloc((void**)&d_ii, bytes) && gpu_malloc((void**)&d_iv, bytes)
 			  && gpu_memcpy_h2d(d_volt, &init.volt[0], bytes, st) && gpu_memcpy_h2d(d_curr, &init.curr[0], bytes, st)
-			  && (!var.fused || (gpu_memset(d_volt_alt, 0, bytes, st) && gpu_memset(d_curr_alt, 0, bytes, st)))
+			  && (!is_fused || (gpu_memset(d_volt_alt, 0, bytes, st) && gpu_memset(d_curr_alt, 0, bytes, st)))
 			  && gpu_memcpy_h2d(d_vv, &vv[0], bytes, st) && gpu_memcpy_h2d(d_vi, &vi[0], bytes, st)
 			  && gpu_memcpy_h2d(d_ii, &ii[0], bytes, st) && gpu_memcpy_h2d(d_iv, &iv[0], bytes, st)
 			  && gpu_stream_sync(st);
 	CHECK(ok, "allocation/upload");
-	gpu_upml* upml = ok ? (var.fused ? gpu_upml_create_ex(g, (unsigned)desc.size(), desc.data(), true, false, st)
-									 : gpu_upml_create(g, (unsigned)desc.size(), desc.data(), st))
+	gpu_upml* upml = ok ? (is_fused ? gpu_upml_create_ex(g, (unsigned)desc.size(), desc.data(), true, is_fused2, st)
+									: gpu_upml_create(g, (unsigned)desc.size(), desc.data(), st))
 						: NULL;
 	CHECK(upml != NULL, "gpu_upml_create");
 	ok = ok && upml;
@@ -584,10 +588,19 @@ static void run_case(const Case& cs, unsigned steps, uint64_t seed, bool ftz, co
 	for (size_t s = 0; s < init.slabs.size(); ++s)
 		edge_matters = edge_matters || init.slabs[s].start[0] + init.slabs[s].num[0] == g.nx
 					   || init.slabs[s].start[1] + init.slabs[s].num[1] == g.ny;
-	int vphase = 0;
-	for (unsigned step = 1; ok && step <= steps; ++step)
+	int vphase = 0, cphase = 0;
+	const unsigned stride_step = is_fused2 ? 2u : 1u;
+	for (unsigned step = 1; ok && step <= steps; step += stride_step)
 	{
-		if (var.fused)
+		if (is_fused2)
+		{
+			ok = gpu_core_step_fused2(g, d_volt, d_volt_alt, d_curr, d_curr_alt, cf, st, upml, vphase, cphase);
+			std::swap(d_volt, d_volt_alt);
+			std::swap(d_curr, d_curr_alt);
+			vphase ^= 1;
+			cphase ^= 1;
+		}
+		else if (is_fused)
 		{
 			ok = gpu_core_step_fused(g, d_volt, d_volt_alt, d_curr, d_curr_alt, cf, st, upml, vphase, 0);
 			std::swap(d_volt, d_volt_alt);
@@ -600,18 +613,21 @@ static void run_case(const Case& cs, unsigned steps, uint64_t seed, bool ftz, co
 		ok = ok && gpu_memcpy_d2h(&dev.volt[0], d_volt, bytes, st) && gpu_memcpy_d2h(&dev.curr[0], d_curr, bytes, st)
 			 && gpu_stream_sync(st);
 		for (size_t s = 0; ok && s < dev.slabs.size(); ++s)
-			ok = var.fused ? gpu_upml_download_flux_phase(upml, (unsigned)s, vphase, 0, &dev.slabs[s].volt_flux[0],
-														  &dev.slabs[s].curr_flux[0], st)
-						   : gpu_upml_download_flux(upml, (unsigned)s, &dev.slabs[s].volt_flux[0],
-													&dev.slabs[s].curr_flux[0], st);
+			ok = is_fused ? gpu_upml_download_flux_phase(upml, (unsigned)s, vphase, is_fused2 ? cphase : 0,
+														 &dev.slabs[s].volt_flux[0], &dev.slabs[s].curr_flux[0], st)
+						  : gpu_upml_download_flux(upml, (unsigned)s, &dev.slabs[s].volt_flux[0],
+												   &dev.slabs[s].curr_flux[0], st);
 		CHECK(ok, "step %u: kernels or read-back", step);
 		if (!ok)
 			break;
 
-		ref_run(g, ref, vv, vi, ii, iv, ftz, REF_Z_UPPER_ZERO, false);
-		ref_run(g, wrong_ftz, vv, vi, ii, iv, !ftz, REF_Z_UPPER_ZERO, false);
-		ref_run(g, wrong_edge, vv, vi, ii, iv, ftz, REF_Z_UPPER_ZERO, true);
-		ref_run(g, wrong_zu, vv, vi, ii, iv, ftz, REF_Z_UPPER_SKIP, false);
+		for (unsigned q = 0; q < stride_step; ++q)
+		{
+			ref_run(g, ref, vv, vi, ii, iv, ftz, REF_Z_UPPER_ZERO, false);
+			ref_run(g, wrong_ftz, vv, vi, ii, iv, !ftz, REF_Z_UPPER_ZERO, false);
+			ref_run(g, wrong_edge, vv, vi, ii, iv, ftz, REF_Z_UPPER_ZERO, true);
+			ref_run(g, wrong_zu, vv, vi, ii, iv, ftz, REF_Z_UPPER_SKIP, false);
+		}
 
 		size_t first = 0, nd;
 		const char* what[2] = {"volt", "curr"};

@@ -278,8 +278,10 @@ static void pool_coefficients(const gpu_core_grid& g, std::vector<float>* a[4], 
 
 static void run_grid(unsigned nx, unsigned ny, unsigned nz, unsigned pad, unsigned steps, uint64_t seed, bool ftz,
 					 CoeffForm form = ARRAYS, unsigned pool = 0, gpu_core_launch launch = gpu_core_launch(),
-					 bool fused = false)
+					 int fused_mode = 0)
 {
+	const bool fused = (fused_mode > 0);
+	const bool fused2 = (fused_mode == 2);
 	gpu_core_grid g;
 	g.nx = nx;
 	g.ny = ny;
@@ -294,7 +296,8 @@ static void run_grid(unsigned nx, unsigned ny, unsigned nz, unsigned pad, unsign
 	const gpu_core_launch L = gpu_core_get_launch(NULL);
 	static const char* form_name[3] = {"coefficient arrays", "compressed, 32-bit index", "compressed, 16-bit index"};
 	printf("grid %ux%ux%u (nzp %u), %u steps, seed %llu, %s%s%s, launch %ux%u\n", nx, ny, nz, g.nzp, steps,
-		   (unsigned long long)seed, form_name[form], pool ? ", pooled" : "", fused ? ", fused" : "", L.bx, L.by);
+		   (unsigned long long)seed, form_name[form], pool ? ", pooled" : "",
+		   fused2 ? ", fused2" : (fused ? ", fused" : ""), L.bx, L.by);
 
 	size_t free_b = 0, total_b = 0;
 	CHECK(gpu_mem_info(&free_b, &total_b), "memory info");
@@ -358,9 +361,15 @@ static void run_grid(unsigned nx, unsigned ny, unsigned nz, unsigned pad, unsign
 	size_t bad_volt = 0, bad_curr = 0;
 	unsigned ftz_differs_at = 0, z_differs_at = 0, zu_differs_at = 0;
 	size_t ref_subnormal_steps = 0;
-	for (unsigned step = 1; ok && step <= steps; ++step)
+	for (unsigned step = 1; ok && step <= steps; step += (fused2 ? 2 : 1))
 	{
-		if (fused)
+		if (fused2)
+		{
+			ok = gpu_core_step_fused2(g, d_volt, d_volt_alt, d_curr, d_curr_alt, cf, s);
+			std::swap(d_volt, d_volt_alt);
+			std::swap(d_curr, d_curr_alt);
+		}
+		else if (fused)
 		{
 			ok = gpu_core_step_fused(g, d_volt, d_volt_alt, d_curr, d_curr_alt, cf, s);
 			std::swap(d_volt, d_volt_alt);
@@ -374,10 +383,14 @@ static void run_grid(unsigned nx, unsigned ny, unsigned nz, unsigned pad, unsign
 		if (!ok)
 			break;
 
-		ref_step(g, ref, vv, vi, ii, iv, ftz, REF_Z_LOWER_ZERO);
-		ref_step(g, wrong_ftz, vv, vi, ii, iv, !ftz, REF_Z_LOWER_ZERO);
-		ref_step(g, wrong_z, vv, vi, ii, iv, ftz, REF_Z_LOWER_SHIFT);
-		ref_step(g, wrong_zu, vv, vi, ii, iv, ftz, REF_Z_LOWER_ZERO, REF_Z_UPPER_SKIP);
+		const unsigned nsub = fused2 ? 2u : 1u;
+		for (unsigned q = 0; q < nsub; ++q)
+		{
+			ref_step(g, ref, vv, vi, ii, iv, ftz, REF_Z_LOWER_ZERO);
+			ref_step(g, wrong_ftz, vv, vi, ii, iv, !ftz, REF_Z_LOWER_ZERO);
+			ref_step(g, wrong_z, vv, vi, ii, iv, ftz, REF_Z_LOWER_SHIFT);
+			ref_step(g, wrong_zu, vv, vi, ii, iv, ftz, REF_Z_LOWER_ZERO, REF_Z_UPPER_SKIP);
+		}
 
 		bool report = (first_bad == 0);
 		size_t dv = compare("volt", g, ref.volt, dev.volt, step, report);
@@ -498,9 +511,12 @@ int main(int argc, char* argv[])
 		run_grid(gr[0], gr[1], gr[2], GPU_CORE_ZPAD, steps, seed + n, ftz, IDX32, 0, wide);
 		run_grid(gr[0], gr[1], gr[2], GPU_CORE_ZPAD, steps, seed + n, ftz, IDX16, 3000, odd);
 		run_grid(gr[0], gr[1], gr[2], 32, steps, seed + n, ftz, IDX32, 3000, thin);
-		run_grid(gr[0], gr[1], gr[2], GPU_CORE_ZPAD, steps, seed + n, ftz, ARRAYS, 0, odd, true);
-		run_grid(gr[0], gr[1], gr[2], GPU_CORE_ZPAD, steps, seed + n, ftz, IDX16, 3000, odd, true);
-		run_grid(gr[0], gr[1], gr[2], 32, steps, seed + n, ftz, IDX32, 3000, thin, true);
+		run_grid(gr[0], gr[1], gr[2], GPU_CORE_ZPAD, steps, seed + n, ftz, ARRAYS, 0, odd, 1);
+		run_grid(gr[0], gr[1], gr[2], GPU_CORE_ZPAD, steps, seed + n, ftz, IDX16, 3000, odd, 1);
+		run_grid(gr[0], gr[1], gr[2], 32, steps, seed + n, ftz, IDX32, 3000, thin, 1);
+		run_grid(gr[0], gr[1], gr[2], GPU_CORE_ZPAD, steps, seed + n, ftz, ARRAYS, 0, odd, 2);
+		run_grid(gr[0], gr[1], gr[2], GPU_CORE_ZPAD, steps, seed + n, ftz, IDX16, 3000, odd, 2);
+		run_grid(gr[0], gr[1], gr[2], 32, steps, seed + n, ftz, IDX32, 3000, thin, 2);
 	}
 
 	CHECK(gpu_device_sync(), "final sync");

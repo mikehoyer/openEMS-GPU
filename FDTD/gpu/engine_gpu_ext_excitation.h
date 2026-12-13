@@ -40,6 +40,7 @@ public:
 	virtual size_t GetDeviceBytes() const;
 	virtual size_t GetDeviceBytesNeeded() const;
 	virtual bool CollectVoltEdges(std::vector<VoltEdge>& out) const;
+	virtual bool CollectCurrEdges(std::vector<VoltEdge>& out) const;
 
 	virtual void Apply2Voltages();
 	virtual void Apply2Current();
