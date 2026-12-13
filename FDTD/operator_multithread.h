@@ -32,6 +32,7 @@ public:
 	virtual ~Operator_Multithread();
 
 	virtual void setNumThreads( unsigned int numThreads );
+	virtual unsigned int GetSetupThreads() const {return m_numThreads > 0 ? m_numThreads : 1;}
 
 	virtual Engine* CreateEngine();
 

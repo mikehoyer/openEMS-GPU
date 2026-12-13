@@ -268,6 +268,11 @@ bool Operator_Ext_UPML::SetGradingFunction(string func)
 
 void Operator_Ext_UPML::CalcGradingKappa(int ny, unsigned int pos[3], double Zm, double kappa_v[3], double kappa_i[3])
 {
+	CalcGradingKappa(*m_GradingFunction, ny, pos, Zm, kappa_v, kappa_i);
+}
+
+void Operator_Ext_UPML::CalcGradingKappa(FunctionParser& gradFunc, int ny, unsigned int pos[3], double Zm, double kappa_v[3], double kappa_i[3]) const
+{
 	double depth=0;
 	double width=0;
 	for (int n=0; n<3; ++n)
@@ -287,7 +292,7 @@ void Operator_Ext_UPML::CalcGradingKappa(int ny, unsigned int pos[3], double Zm,
 				depth-=m_Op->GetEdgeLength(n,pos)/2;
 			double vars[5] = {depth, width/m_Size[2*n], width, Zm, (double)m_Size[2*n]};
 			if (depth>0)
-				kappa_v[n] = m_GradingFunction->Eval(vars);
+				kappa_v[n] = gradFunc.Eval(vars);
 			else
 				kappa_v[n]=0;
 			if (n==ny)
@@ -299,7 +304,7 @@ void Operator_Ext_UPML::CalcGradingKappa(int ny, unsigned int pos[3], double Zm,
 				depth=0;
 			vars[0]=depth;
 			if (depth>0)
-				kappa_i[n] = m_GradingFunction->Eval(vars);
+				kappa_i[n] = gradFunc.Eval(vars);
 			else
 				kappa_i[n] = 0;
 		}
@@ -318,7 +323,7 @@ void Operator_Ext_UPML::CalcGradingKappa(int ny, unsigned int pos[3], double Zm,
 				depth+=m_Op->GetEdgeLength(n,pos)/2;
 			double vars[5] = {depth, width/(m_Size[2*n+1]), width, Zm, (double)m_Size[2*n+1]};
 			if (depth>0)
-				kappa_v[n] = m_GradingFunction->Eval(vars);
+				kappa_v[n] = gradFunc.Eval(vars);
 			else
 				kappa_v[n]=0;
 			if (n==ny)
@@ -330,7 +335,7 @@ void Operator_Ext_UPML::CalcGradingKappa(int ny, unsigned int pos[3], double Zm,
 				depth=0;
 			vars[0]=depth;
 			if (depth>0)
-				kappa_i[n] = m_GradingFunction->Eval(vars);
+				kappa_i[n] = gradFunc.Eval(vars);
 			else
 				kappa_i[n]=0;
 		}
@@ -359,30 +364,104 @@ bool Operator_Ext_UPML::BuildExtension()
 	iifo.Init("iifo", m_numLines);
 	iifn.Init("iifn", m_numLines);
 
-	unsigned int pos[3];
-	unsigned int loc_pos[3];
-	int nP,nPP;
-	double kappa_v[3]={0,0,0};
-	double kappa_i[3]={0,0,0};
-	double eff_Mat[4];
-	double dT = m_Op->GetTimestep();
+	const double dT = m_Op->GetTimestep();
+	const unsigned int numCols = m_numLines[0] * m_numLines[1];
 
-	for (loc_pos[0]=0; loc_pos[0]<m_numLines[0]; ++loc_pos[0])
+	// For Cartesian grids, grading kappa depends only on (axis, pos[axis], axis == ny).
+	// Precompute 1D tables so fparser is evaluated ~O(Nx+Ny+Nz) times instead of O(cells).
+	std::vector<double> kv_same[3], kv_diff[3], ki_same[3], ki_diff[3];
+	const bool use1DKappa = (m_Op_Cyl == NULL);
+	if (use1DKappa)
 	{
-		pos[0] = loc_pos[0] + m_StartPos[0];
-		for (loc_pos[1]=0; loc_pos[1]<m_numLines[1]; ++loc_pos[1])
+		for (int d = 0; d < 3; ++d)
 		{
+			const unsigned int len = m_numLines[d];
+			kv_same[d].resize(len);
+			kv_diff[d].resize(len);
+			ki_same[d].resize(len);
+			ki_diff[d].resize(len);
+			unsigned int p[3] = {m_StartPos[0], m_StartPos[1], m_StartPos[2]};
+			double kv[3], ki[3];
+			for (unsigned int i = 0; i < len; ++i)
+			{
+				p[d] = m_StartPos[d] + i;
+				CalcGradingKappa(*m_GradingFunction, d, p, Z0, kv, ki);
+				kv_same[d][i] = kv[d];
+				ki_same[d][i] = ki[d];
+				CalcGradingKappa(*m_GradingFunction, (d + 1) % 3, p, Z0, kv, ki);
+				kv_diff[d][i] = kv[d];
+				ki_diff[d][i] = ki[d];
+			}
+		}
+	}
+
+	const unsigned int nzTotal = m_Op->GetNumberOfLines(2, true);
+	static const std::vector<CSPrimitives*> emptyPrims;
+
+	m_Op->ParallelFor(numCols, [&](unsigned int colLo, unsigned int colHi) {
+		FunctionParser localGrad;
+		if (!use1DKappa)
+			localGrad.Parse(m_GradFunc.c_str(), "D,dl,W,Z,N");
+
+		unsigned int pos[3];
+		unsigned int loc_pos[3];
+		double kappa_v[3]={0,0,0};
+		double kappa_i[3]={0,0,0};
+		double eff_Mat[4];
+		std::vector<double> zMin, zMax;
+		std::vector<CSPrimitives*> zPrims;
+
+		for (unsigned int col = colLo; col < colHi; ++col)
+		{
+			loc_pos[0] = col / m_numLines[1];
+			loc_pos[1] = col % m_numLines[1];
+			pos[0] = loc_pos[0] + m_StartPos[0];
 			pos[1] = loc_pos[1] + m_StartPos[1];
 			vector<CSPrimitives*> vPrims = m_Op->GetPrimitivesBoundBox(pos[0], pos[1], -1, CSProperties::MATERIAL);
+			const size_t nPrims = vPrims.size();
+			zMin.resize(nPrims);
+			zMax.resize(nPrims);
+			for (size_t p = 0; p < nPrims; ++p)
+			{
+				if (!m_Op->GetPrimZRange(vPrims[p], zMin[p], zMax[p]))
+				{
+					zMin[p] = -1e300;
+					zMax[p] =  1e300;
+				}
+			}
+
 			for (loc_pos[2]=0; loc_pos[2]<m_numLines[2]; ++loc_pos[2])
 			{
 				pos[2] = loc_pos[2] + m_StartPos[2];
+				const std::vector<CSPrimitives*>* active = &emptyPrims;
+				if (nPrims > 0)
+				{
+					const double zLo = m_Op->GetDiscLine(2, pos[2] > 0 ? pos[2] - 1 : 0);
+					const double zHi = m_Op->GetDiscLine(2, pos[2] + 1 < nzTotal ? pos[2] + 1 : nzTotal - 1);
+					zPrims.clear();
+					for (size_t p = 0; p < nPrims; ++p)
+						if (zMax[p] >= zLo && zMin[p] <= zHi)
+							zPrims.push_back(vPrims[p]);
+					if (!zPrims.empty())
+						active = &zPrims;
+				}
 				for (int n=0; n<3; ++n)
 				{
-					m_Op->Calc_EffMatPos(n,pos,eff_Mat,vPrims);
-					CalcGradingKappa(n, pos,Z0 ,kappa_v ,kappa_i);
-					nP = (n+1)%3;
-					nPP = (n+2)%3;
+					m_Op->Calc_EffMatPos(n,pos,eff_Mat,*active);
+					if (use1DKappa)
+					{
+						for (int d = 0; d < 3; ++d)
+						{
+							kappa_v[d] = (d == n) ? kv_same[d][loc_pos[d]] : kv_diff[d][loc_pos[d]];
+							kappa_i[d] = (d == n) ? ki_same[d][loc_pos[d]] : ki_diff[d][loc_pos[d]];
+						}
+					}
+					else
+					{
+						CalcGradingKappa(localGrad, n, pos, Z0, kappa_v, kappa_i);
+					}
+					const int nP = (n+1)%3;
+					const int nPP = (n+2)%3;
 					// if eff_Mat[1] > 1e3 assume a metal and disable PML to continue a signal layer
 					// sigma > 1000 S/m is "very lossy" already...
 					if (((kappa_v[0]+kappa_v[1]+kappa_v[2])!=0) && (eff_Mat[1]<1e3))
@@ -440,7 +519,7 @@ bool Operator_Ext_UPML::BuildExtension()
 				}
 			}
 		}
-	}
+	});
 	return true;
 }
 

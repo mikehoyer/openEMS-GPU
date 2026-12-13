@@ -107,7 +107,18 @@ protected:
 		int ny,
 		const double coords[3],
 		int MatType,
-		std::vector<CSPrimitives*> vPrims,
+		const std::vector<CSPrimitives*>& vPrims,
+		bool markAsUsed=true
+	) const;
+
+	virtual void GetMaterialPair(
+		int ny,
+		const double coords[3],
+		int MatTypeA,
+		int MatTypeB,
+		const std::vector<CSPrimitives*>& vPrims,
+		double& valA,
+		double& valB,
 		bool markAsUsed=true
 	) const;
 

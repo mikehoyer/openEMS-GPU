@@ -19,8 +19,10 @@
 #include "engine_sse_compressed.h"
 #include "engine_sse.h"
 
-#include <map>
+#include <cstdint>
 #include <cstring>
+#include <map>
+#include <vector>
 
 using std::cout;
 using std::endl;
@@ -111,6 +113,52 @@ void Operator_SSE_Compressed::ShowStat() const
 	cout << "-----------------------------------" << endl;
 }
 
+namespace {
+
+static inline uint32_t CanonFloatBits(float v)
+{
+	uint32_t bits;
+	memcpy(&bits, &v, sizeof(bits));
+	return (bits == 0x80000000u) ? 0u : bits;
+}
+
+static inline uint64_t HashVec4(uint64_t h, const f4vector& v)
+{
+	for (int c = 0; c < 4; ++c)
+	{
+		h ^= CanonFloatBits(v.f[c]);
+		h *= 1099511628211ULL;
+	}
+	return h;
+}
+
+static inline uint64_t HashCoeff(const f4vector vv[3], const f4vector vi[3],
+								 const f4vector iv[3], const f4vector ii[3])
+{
+	uint64_t h = 14695981039346656037ULL;
+	for (int n = 0; n < 3; ++n)
+	{
+		h = HashVec4(h, vv[n]);
+		h = HashVec4(h, vi[n]);
+		h = HashVec4(h, iv[n]);
+		h = HashVec4(h, ii[n]);
+	}
+	h ^= h >> 33;
+	h *= 0xff51afd7ed558ccdULL;
+	h ^= h >> 33;
+	return h;
+}
+
+static inline bool Vec4Equal(const f4vector& a, const f4vector& b)
+{
+	for (int c = 0; c < 4; ++c)
+		if (CanonFloatBits(a.f[c]) != CanonFloatBits(b.f[c]))
+			return false;
+	return true;
+}
+
+} // namespace
+
 bool Operator_SSE_Compressed::CompressOperator()
 {
 	if (g_settings.GetVerboseLevel()>0)
@@ -121,7 +169,25 @@ bool Operator_SSE_Compressed::CompressOperator()
 	ArrayLib::ArrayNIJK<f4vector>& f4_iv = *f4_iv_ptr;
 	ArrayLib::ArrayNIJK<f4vector>& f4_ii = *f4_ii_ptr;
 
-	std::map<SSE_coeff,unsigned int> lookUpMap;
+	const uint32_t kEmpty = 0xFFFFFFFFu;
+	size_t tableCap = 4096;
+	std::vector<uint32_t> table(tableCap, kEmpty);
+	std::vector<uint64_t> hashes;
+	hashes.reserve(1024);
+
+	auto rehash = [&](size_t newCap) {
+		std::vector<uint32_t> next(newCap, kEmpty);
+		const size_t mask = newCap - 1;
+		for (uint32_t idx = 0; idx < (uint32_t)hashes.size(); ++idx)
+		{
+			size_t slot = (size_t)hashes[idx] & mask;
+			while (next[slot] != kEmpty)
+				slot = (slot + 1) & mask;
+			next[slot] = idx;
+		}
+		table.swap(next);
+		tableCap = newCap;
+	};
 
 	unsigned int pos[3];
 	for (pos[0]=0; pos[0]<numLines[0]; ++pos[0])
@@ -130,18 +196,41 @@ bool Operator_SSE_Compressed::CompressOperator()
 		{
 			for (pos[2]=0; pos[2]<numVectors; ++pos[2])
 			{
-				f4vector vv[3] = { f4_vv(0, pos[0], pos[1], pos[2]), f4_vv(1, pos[0], pos[1], pos[2]), f4_vv(2, pos[0], pos[1], pos[2]) };
-				f4vector vi[3] = { f4_vi(0, pos[0], pos[1], pos[2]), f4_vi(1, pos[0], pos[1], pos[2]), f4_vi(2, pos[0], pos[1], pos[2]) };
-				f4vector iv[3] = { f4_iv(0, pos[0], pos[1], pos[2]), f4_iv(1, pos[0], pos[1], pos[2]), f4_iv(2, pos[0], pos[1], pos[2]) };
-				f4vector ii[3] = { f4_ii(0, pos[0], pos[1], pos[2]), f4_ii(1, pos[0], pos[1], pos[2]), f4_ii(2, pos[0], pos[1], pos[2]) };
-				SSE_coeff c( vv, vi, iv, ii );
+				const f4vector vv[3] = { f4_vv(0, pos[0], pos[1], pos[2]), f4_vv(1, pos[0], pos[1], pos[2]), f4_vv(2, pos[0], pos[1], pos[2]) };
+				const f4vector vi[3] = { f4_vi(0, pos[0], pos[1], pos[2]), f4_vi(1, pos[0], pos[1], pos[2]), f4_vi(2, pos[0], pos[1], pos[2]) };
+				const f4vector iv[3] = { f4_iv(0, pos[0], pos[1], pos[2]), f4_iv(1, pos[0], pos[1], pos[2]), f4_iv(2, pos[0], pos[1], pos[2]) };
+				const f4vector ii[3] = { f4_ii(0, pos[0], pos[1], pos[2]), f4_ii(1, pos[0], pos[1], pos[2]), f4_ii(2, pos[0], pos[1], pos[2]) };
 
-				std::map<SSE_coeff,unsigned int>::iterator it;
-				it = lookUpMap.find(c);
-				if (it == lookUpMap.end())
+				const uint64_t h = HashCoeff(vv, vi, iv, ii);
+				const size_t mask = tableCap - 1;
+				size_t slot = (size_t)h & mask;
+				uint32_t found = kEmpty;
+				while (table[slot] != kEmpty)
 				{
-					// not found -> insert
-					unsigned int index = f4_vv_Compressed[0].size();
+					const uint32_t idx = table[slot];
+					if (hashes[idx] == h &&
+						Vec4Equal(f4_vv_Compressed[0][idx], vv[0]) &&
+						Vec4Equal(f4_vv_Compressed[1][idx], vv[1]) &&
+						Vec4Equal(f4_vv_Compressed[2][idx], vv[2]) &&
+						Vec4Equal(f4_vi_Compressed[0][idx], vi[0]) &&
+						Vec4Equal(f4_vi_Compressed[1][idx], vi[1]) &&
+						Vec4Equal(f4_vi_Compressed[2][idx], vi[2]) &&
+						Vec4Equal(f4_iv_Compressed[0][idx], iv[0]) &&
+						Vec4Equal(f4_iv_Compressed[1][idx], iv[1]) &&
+						Vec4Equal(f4_iv_Compressed[2][idx], iv[2]) &&
+						Vec4Equal(f4_ii_Compressed[0][idx], ii[0]) &&
+						Vec4Equal(f4_ii_Compressed[1][idx], ii[1]) &&
+						Vec4Equal(f4_ii_Compressed[2][idx], ii[2]))
+					{
+						found = idx;
+						break;
+					}
+					slot = (slot + 1) & mask;
+				}
+
+				if (found == kEmpty)
+				{
+					const uint32_t index = (uint32_t)f4_vv_Compressed[0].size();
 					for (int n=0; n<3; n++)
 					{
 						f4_vv_Compressed[n].push_back( vv[n] );
@@ -149,14 +238,15 @@ bool Operator_SSE_Compressed::CompressOperator()
 						f4_iv_Compressed[n].push_back( iv[n] );
 						f4_ii_Compressed[n].push_back( ii[n] );
 					}
-					lookUpMap[c] = index;
+					hashes.push_back(h);
+					table[slot] = index;
 					m_Op_index(pos[0], pos[1], pos[2]) = index;
+					if ((hashes.size() + 1) * 2 >= tableCap)
+						rehash(tableCap * 2);
 				}
 				else
 				{
-					// this operator is already in the list
-					unsigned int index = (*it).second;
-					m_Op_index(pos[0], pos[1], pos[2]) = index;
+					m_Op_index(pos[0], pos[1], pos[2]) = found;
 				}
 			}
 		}

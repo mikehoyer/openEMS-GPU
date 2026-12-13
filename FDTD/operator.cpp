@@ -17,7 +17,9 @@
 
 #include <fstream>
 #include <algorithm>
+#include <exception>
 #include <stdexcept>
+#include <thread>
 #include "operator.h"
 #include "engine.h"
 #include "extensions/operator_extension.h"
@@ -954,9 +956,60 @@ void Operator::SetExcitationSignal(Excitation* exc)
 	m_Exc=exc;
 }
 
+void Operator::ParallelFor(unsigned int count, const std::function<void(unsigned int, unsigned int)>& fn) const
+{
+	if (count == 0)
+		return;
+	unsigned int nt = GetSetupThreads();
+	if (nt <= 1 || count < 2)
+	{
+		fn(0, count);
+		return;
+	}
+	if (nt > count)
+		nt = count;
+	std::vector<std::thread> workers;
+	workers.reserve(nt - 1);
+	std::vector<std::exception_ptr> excs(nt);
+	for (unsigned int t = 0; t < nt; ++t)
+	{
+		const unsigned int lo = (unsigned int)((size_t)count * t / nt);
+		const unsigned int hi = (unsigned int)((size_t)count * (t + 1) / nt);
+		if (t + 1 < nt)
+		{
+			workers.emplace_back([&fn, &excs, t, lo, hi]() {
+				try
+				{
+					fn(lo, hi);
+				}
+				catch (...)
+				{
+					excs[t] = std::current_exception();
+				}
+			});
+		}
+		else
+		{
+			try
+			{
+				fn(lo, hi);
+			}
+			catch (...)
+			{
+				excs[t] = std::current_exception();
+			}
+		}
+	}
+	for (size_t i = 0; i < workers.size(); ++i)
+		workers[i].join();
+	for (size_t i = 0; i < excs.size(); ++i)
+		if (excs[i])
+			std::rethrow_exception(excs[i]);
+}
+
 void Operator::Calc_ECOperatorPos(int n, unsigned int* pos)
 {
-	unsigned int i = MainOp->SetPos(pos[0],pos[1],pos[2]);
+	const unsigned int i = pos[0] + pos[1] * numLines[0] + pos[2] * numLines[0] * numLines[1];
 	double C = EC_C[n][i];
 	double G = EC_G[n][i];
 	if (C>0)
@@ -984,8 +1037,31 @@ void Operator::Calc_ECOperatorPos(int n, unsigned int* pos)
 	}
 }
 
+bool Operator::GetPrimZRange(CSPrimitives* prim, double& zMin, double& zMax) const
+{
+	std::unordered_map<CSPrimitives*, std::pair<double,double> >::const_iterator it = m_PrimZRange.find(prim);
+	if (it == m_PrimZRange.end())
+		return false;
+	zMin = it->second.first;
+	zMax = it->second.second;
+	return true;
+}
+
 int Operator::CalcECOperator( DebugFlags debugFlags )
 {
+	// Cache all primitive bounding boxes & dimensions on the main thread before parallel setup.
+	m_PrimZRange.clear();
+	if (CSX)
+	{
+		std::vector<CSPrimitives*> allPrims = CSX->GetAllPrimitives(false, CSProperties::ANY);
+		double bb[6];
+		for (size_t p = 0; p < allPrims.size(); ++p)
+		{
+			if (allPrims[p]->GetBoundBox(bb))
+				m_PrimZRange[allPrims[p]] = std::make_pair(bb[4], bb[5]);
+			allPrims[p]->GetDimension();
+		}
+	}
 	Init_EC();
 	InitDataStorage();
 
@@ -1024,21 +1100,14 @@ int Operator::CalcECOperator( DebugFlags debugFlags )
 
 	InitOperator();
 
-	unsigned int pos[3];
-
-	for (int n=0; n<3; ++n)
-	{
-		for (pos[0]=0; pos[0]<numLines[0]; ++pos[0])
-		{
-			for (pos[1]=0; pos[1]<numLines[1]; ++pos[1])
-			{
-				for (pos[2]=0; pos[2]<numLines[2]; ++pos[2])
-				{
-					Calc_ECOperatorPos(n,pos);
-				}
-			}
-		}
-	}
+	ParallelFor(numLines[0], [&](unsigned int x0, unsigned int x1) {
+		unsigned int pos[3];
+		for (int n=0; n<3; ++n)
+			for (pos[2]=0; pos[2]<numLines[2]; ++pos[2])
+				for (pos[1]=0; pos[1]<numLines[1]; ++pos[1])
+					for (pos[0]=x0; pos[0]<x1; ++pos[0])
+						Calc_ECOperatorPos(n,pos);
+	});
 
 	//Apply PEC to all boundary's
 	bool PEC[6]={1,1,1,1,1,1};
@@ -1192,7 +1261,7 @@ bool Operator::Calc_ECPos(
 	int ny,
 	const unsigned int* pos,
 	double* EC,
-	std::vector<CSPrimitives*> vPrims
+	const std::vector<CSPrimitives*>& vPrims
 ) const
 {
 	double EffMat[4];
@@ -1279,30 +1348,34 @@ double Operator::GetMaterial(
 	int ny,
 	const double* coords,
 	int MatType,
-	std::vector<CSPrimitives*> vPrims,
+	const std::vector<CSPrimitives*>& vPrims,
 	bool markAsUsed
 ) const
 {
-	CSProperties* prop = CSX->GetPropertyByCoordPriority(coords,vPrims,markAsUsed);
-
-	CSPropMaterial* mat = dynamic_cast<CSPropMaterial*>(prop);
-	if (mat)
+	if (!vPrims.empty())
 	{
-		switch (MatType)
+		CSProperties* prop = CSX->GetPropertyByCoordPriority(coords,vPrims,markAsUsed);
+		CSPropMaterial* mat = (prop && (prop->GetType() & CSProperties::MATERIAL))
+								  ? static_cast<CSPropMaterial*>(prop)
+								  : dynamic_cast<CSPropMaterial*>(prop);
+		if (mat)
 		{
-		case 0:
-			return mat->GetEpsilonWeighted(ny,coords);
-		case 1:
-			return mat->GetKappaWeighted(ny,coords);
-		case 2:
-			return mat->GetMueWeighted(ny,coords);
-		case 3:
-			return mat->GetSigmaWeighted(ny,coords);
-		case 4:
-			return mat->GetDensityWeighted(coords);
-		default:
-			cerr << "Operator::GetMaterial: Error: unknown material type" << endl;
-			return 0;
+			switch (MatType)
+			{
+			case 0:
+				return mat->GetEpsilonWeighted(ny,coords);
+			case 1:
+				return mat->GetKappaWeighted(ny,coords);
+			case 2:
+				return mat->GetMueWeighted(ny,coords);
+			case 3:
+				return mat->GetSigmaWeighted(ny,coords);
+			case 4:
+				return mat->GetDensityWeighted(coords);
+			default:
+				cerr << "Operator::GetMaterial: Error: unknown material type" << endl;
+				return 0;
+			}
 		}
 	}
 
@@ -1324,11 +1397,58 @@ double Operator::GetMaterial(
 	}
 }
 
+void Operator::GetMaterialPair(
+	int ny,
+	const double* coords,
+	int MatTypeA,
+	int MatTypeB,
+	const std::vector<CSPrimitives*>& vPrims,
+	double& valA,
+	double& valB,
+	bool markAsUsed
+) const
+{
+	CSPropMaterial* mat = NULL;
+	if (!vPrims.empty())
+	{
+		CSProperties* prop = CSX->GetPropertyByCoordPriority(coords,vPrims,markAsUsed);
+		if (prop)
+			mat = (prop->GetType() & CSProperties::MATERIAL)
+					  ? static_cast<CSPropMaterial*>(prop)
+					  : dynamic_cast<CSPropMaterial*>(prop);
+	}
+	auto eval = [&](int t) -> double {
+		if (mat)
+		{
+			switch (t)
+			{
+			case 0: return mat->GetEpsilonWeighted(ny,coords);
+			case 1: return mat->GetKappaWeighted(ny,coords);
+			case 2: return mat->GetMueWeighted(ny,coords);
+			case 3: return mat->GetSigmaWeighted(ny,coords);
+			case 4: return mat->GetDensityWeighted(coords);
+			default: return 0;
+			}
+		}
+		switch (t)
+		{
+		case 0: return GetBackgroundEpsR();
+		case 1: return GetBackgroundKappa();
+		case 2: return GetBackgroundMueR();
+		case 3: return GetBackgroundSigma();
+		case 4: return GetBackgroundDensity();
+		default: return 0;
+		}
+	};
+	valA = eval(MatTypeA);
+	valB = eval(MatTypeB);
+}
+
 bool Operator::AverageMatCellCenter(
 	int ny,
 	const unsigned int* pos,
 	double* EffMat,
-	std::vector<CSPrimitives *> vPrims
+	const std::vector<CSPrimitives*>& vPrims
 ) const
 {
 	int n=ny;
@@ -1343,14 +1463,16 @@ bool Operator::AverageMatCellCenter(
 	EffMat[1] = 0;
 	EffMat[2] = 0;
 	EffMat[3] = 0;
+	double m0, m1;
 
 	//******************************* epsilon,kappa averaging *****************************//
 	//shift up-right
 	if (GetCellCenterMaterialAvgCoord(loc_pos,coord))
 	{
 		A_n = GetNodeArea(ny,loc_pos,true);
-		EffMat[0] += GetMaterial(n, coord, 0, vPrims)*A_n;
-		EffMat[1] += GetMaterial(n, coord, 1, vPrims)*A_n;
+		GetMaterialPair(n, coord, 0, 1, vPrims, m0, m1);
+		EffMat[0] += m0*A_n;
+		EffMat[1] += m1*A_n;
 		area+=A_n;
 	}
 
@@ -1359,8 +1481,9 @@ bool Operator::AverageMatCellCenter(
 	if (GetCellCenterMaterialAvgCoord(loc_pos,coord))
 	{
 		A_n = GetNodeArea(ny,loc_pos,true);
-		EffMat[0] += GetMaterial(n, coord, 0, vPrims)*A_n;
-		EffMat[1] += GetMaterial(n, coord, 1, vPrims)*A_n;
+		GetMaterialPair(n, coord, 0, 1, vPrims, m0, m1);
+		EffMat[0] += m0*A_n;
+		EffMat[1] += m1*A_n;
 		area+=A_n;
 	}
 
@@ -1370,8 +1493,9 @@ bool Operator::AverageMatCellCenter(
 	if (GetCellCenterMaterialAvgCoord(loc_pos,coord))
 	{
 		A_n = GetNodeArea(ny,loc_pos,true);
-		EffMat[0] += GetMaterial(n, coord, 0, vPrims)*A_n;
-		EffMat[1] += GetMaterial(n, coord, 1, vPrims)*A_n;
+		GetMaterialPair(n, coord, 0, 1, vPrims, m0, m1);
+		EffMat[0] += m0*A_n;
+		EffMat[1] += m1*A_n;
 		area+=A_n;
 	}
 
@@ -1380,8 +1504,9 @@ bool Operator::AverageMatCellCenter(
 	if (GetCellCenterMaterialAvgCoord(loc_pos,coord))
 	{
 		A_n = GetNodeArea(ny,loc_pos,true);
-		EffMat[0] += GetMaterial(n, coord, 0, vPrims)*A_n;
-		EffMat[1] += GetMaterial(n, coord, 1, vPrims)*A_n;
+		GetMaterialPair(n, coord, 0, 1, vPrims, m0, m1);
+		EffMat[0] += m0*A_n;
+		EffMat[1] += m1*A_n;
 		area+=A_n;
 	}
 
@@ -1393,14 +1518,14 @@ bool Operator::AverageMatCellCenter(
 	loc_pos[1]=pos[1];
 	loc_pos[2]=pos[2];
 	double length=0;
-	double delta_ny,sigma;
+	double delta_ny,mue,sigma;
 	//shift down
 	--loc_pos[n];
 	if (GetCellCenterMaterialAvgCoord(loc_pos,coord))
 	{
 		delta_ny = GetNodeWidth(n,loc_pos,true);
-		EffMat[2] += delta_ny / GetMaterial(n, coord, 2, vPrims);
-		sigma = GetMaterial(n, coord, 3, vPrims);
+		GetMaterialPair(n, coord, 2, 3, vPrims, mue, sigma);
+		EffMat[2] += delta_ny / mue;
 		if (sigma)
 			EffMat[3] += delta_ny / sigma;
 		else
@@ -1413,8 +1538,8 @@ bool Operator::AverageMatCellCenter(
 	if (GetCellCenterMaterialAvgCoord(loc_pos,coord))
 	{
 		delta_ny = GetNodeWidth(n,loc_pos,true);
-		EffMat[2] += delta_ny / GetMaterial(n, coord, 2, vPrims);
-		sigma = GetMaterial(n, coord, 3, vPrims);
+		GetMaterialPair(n, coord, 2, 3, vPrims, mue, sigma);
+		EffMat[2] += delta_ny / mue;
 		if (sigma)
 			EffMat[3] += delta_ny / sigma;
 		else
@@ -1439,7 +1564,7 @@ bool Operator::AverageMatQuarterCell(
 	int ny,
 	const unsigned int* pos,
 	double* EffMat,
-	std::vector<CSPrimitives*> vPrims
+	const std::vector<CSPrimitives*>& vPrims
 ) const
 {
 	int n=ny;
@@ -1460,6 +1585,7 @@ bool Operator::AverageMatQuarterCell(
 	int loc_pos[3] = {(int)pos[0],(int)pos[1],(int)pos[2]};
 	double A_n;
 	double area = 0;
+	double m0, m1;
 
 	//******************************* epsilon,kappa averaging *****************************//
 	//shift up-right
@@ -1467,8 +1593,9 @@ bool Operator::AverageMatQuarterCell(
 	shiftCoord[nP] = coord[nP]+deltaP*0.25;
 	shiftCoord[nPP] = coord[nPP]+deltaPP*0.25;
 	A_n = GetNodeArea(ny,loc_pos,true);
-	EffMat[0] = GetMaterial(n, shiftCoord, 0, vPrims)*A_n;
-	EffMat[1] = GetMaterial(n, shiftCoord, 1, vPrims)*A_n;
+	GetMaterialPair(n, shiftCoord, 0, 1, vPrims, m0, m1);
+	EffMat[0] = m0*A_n;
+	EffMat[1] = m1*A_n;
 	area+=A_n;
 
 	//shift up-left
@@ -1478,8 +1605,9 @@ bool Operator::AverageMatQuarterCell(
 
 	--loc_pos[nP];
 	A_n = GetNodeArea(ny,loc_pos,true);
-	EffMat[0] += GetMaterial(n, shiftCoord, 0, vPrims)*A_n;
-	EffMat[1] += GetMaterial(n, shiftCoord, 1, vPrims)*A_n;
+	GetMaterialPair(n, shiftCoord, 0, 1, vPrims, m0, m1);
+	EffMat[0] += m0*A_n;
+	EffMat[1] += m1*A_n;
 	area+=A_n;
 
 	//shift down-right
@@ -1489,8 +1617,9 @@ bool Operator::AverageMatQuarterCell(
 	++loc_pos[nP];
 	--loc_pos[nPP];
 	A_n = GetNodeArea(ny,loc_pos,true);
-	EffMat[0] += GetMaterial(n, shiftCoord, 0, vPrims)*A_n;
-	EffMat[1] += GetMaterial(n, shiftCoord, 1, vPrims)*A_n;
+	GetMaterialPair(n, shiftCoord, 0, 1, vPrims, m0, m1);
+	EffMat[0] += m0*A_n;
+	EffMat[1] += m1*A_n;
 	area+=A_n;
 
 	//shift down-left
@@ -1499,8 +1628,9 @@ bool Operator::AverageMatQuarterCell(
 	shiftCoord[nPP] = coord[nPP]-deltaPP_M*0.25;
 	--loc_pos[nP];
 	A_n = GetNodeArea(ny,loc_pos,true);
-	EffMat[0] += GetMaterial(n, shiftCoord, 0, vPrims)*A_n;
-	EffMat[1] += GetMaterial(n, shiftCoord, 1, vPrims)*A_n;
+	GetMaterialPair(n, shiftCoord, 0, 1, vPrims, m0, m1);
+	EffMat[0] += m0*A_n;
+	EffMat[1] += m1*A_n;
 	area+=A_n;
 
 	EffMat[0]*=EPS0/area;
@@ -1511,6 +1641,7 @@ bool Operator::AverageMatQuarterCell(
 	loc_pos[1]=pos[1];
 	loc_pos[2]=pos[2];
 	double length=0;
+	double mue, sigma;
 
 	//shift down
 	shiftCoord[n] = coord[n]-delta_M*0.25;
@@ -1518,8 +1649,8 @@ bool Operator::AverageMatQuarterCell(
 	shiftCoord[nPP] = coord[nPP]+deltaPP*0.5;
 	--loc_pos[n];
 	double delta_ny = GetNodeWidth(n,loc_pos,true);
-	EffMat[2] = delta_ny / GetMaterial(n, shiftCoord, 2, vPrims);
-	double sigma = GetMaterial(n, shiftCoord, 3, vPrims);
+	GetMaterialPair(n, shiftCoord, 2, 3, vPrims, mue, sigma);
+	EffMat[2] = delta_ny / mue;
 	if (sigma)
 		EffMat[3] = delta_ny / sigma;
 	else
@@ -1532,8 +1663,8 @@ bool Operator::AverageMatQuarterCell(
 	shiftCoord[nPP] = coord[nPP]+deltaPP*0.5;
 	++loc_pos[n];
 	delta_ny = GetNodeWidth(n,loc_pos,true);
-	EffMat[2] += delta_ny / GetMaterial(n, shiftCoord, 2, vPrims);
-	sigma = GetMaterial(n, shiftCoord, 3, vPrims);
+	GetMaterialPair(n, shiftCoord, 2, 3, vPrims, mue, sigma);
+	EffMat[2] += delta_ny / mue;
 	if (sigma)
 		EffMat[3] += delta_ny / sigma;
 	else
@@ -1558,7 +1689,7 @@ bool Operator::Calc_EffMatPos(
 	int ny,
 	const unsigned int* pos,
 	double* EffMat,
-	std::vector<CSPrimitives *> vPrims
+	const std::vector<CSPrimitives*>& vPrims
 ) const
 {
 	switch (m_MatAverageMethod)
@@ -1765,25 +1896,28 @@ bool Operator::IsLEparRC(const CSPropLumpedElement* const p_prop)
 
 void Operator::Init_EC()
 {
+	const unsigned int sz = MainOp->GetSize();
 	for (int n=0; n<3; ++n)
 	{
-		//init x-cell-array
 		delete[] EC_C[n];
 		delete[] EC_G[n];
 		delete[] EC_L[n];
 		delete[] EC_R[n];
-		EC_C[n] = new FDTD_FLOAT[MainOp->GetSize()];
-		EC_G[n] = new FDTD_FLOAT[MainOp->GetSize()];
-		EC_L[n] = new FDTD_FLOAT[MainOp->GetSize()];
-		EC_R[n] = new FDTD_FLOAT[MainOp->GetSize()];
-		for (unsigned int i=0; i<MainOp->GetSize(); i++) //init all
-		{
-			EC_C[n][i]=0;
-			EC_G[n][i]=0;
-			EC_L[n][i]=0;
-			EC_R[n][i]=0;
-		}
+		EC_C[n] = new FDTD_FLOAT[sz];
+		EC_G[n] = new FDTD_FLOAT[sz];
+		EC_L[n] = new FDTD_FLOAT[sz];
+		EC_R[n] = new FDTD_FLOAT[sz];
 	}
+	ParallelFor(sz, [&](unsigned int lo, unsigned int hi) {
+		const size_t bytes = (size_t)(hi - lo) * sizeof(FDTD_FLOAT);
+		for (int n=0; n<3; ++n)
+		{
+			memset(EC_C[n] + lo, 0, bytes);
+			memset(EC_G[n] + lo, 0, bytes);
+			memset(EC_L[n] + lo, 0, bytes);
+			memset(EC_R[n] + lo, 0, bytes);
+		}
+	});
 }
 
 bool Operator::Calc_EC()
@@ -1827,25 +1961,54 @@ Operator::GetPrimitivesBoundBox(
 
 void Operator::Calc_EC_Range(unsigned int xStart, unsigned int xStop)
 {
-//	std::vector<CSPrimitives*> vPrims = this->CSX->GetAllPrimitives(true, CSProperties::MATERIAL);
-	unsigned int ipos;
+	static const std::vector<CSPrimitives*> emptyPrims;
+	const unsigned int nx = numLines[0];
+	const unsigned int ny = numLines[1];
+	const unsigned int nz = numLines[2];
+	const unsigned int zStride = nx * ny;
 	unsigned int pos[3];
 	double inEC[4];
+	std::vector<double> zMin, zMax;
+	std::vector<CSPrimitives*> zPrims;
 	for (pos[0]=xStart; pos[0]<=xStop; ++pos[0])
 	{
-		for (pos[1]=0; pos[1]<numLines[1]; ++pos[1])
+		for (pos[1]=0; pos[1]<ny; ++pos[1])
 		{
 			std::vector<CSPrimitives*> vPrims = this->GetPrimitivesBoundBox(
 				pos[0], pos[1], -1,
 				CSProperties::MATERIAL
 			);
-
-			for (pos[2]=0; pos[2]<numLines[2]; ++pos[2])
+			const size_t nPrims = vPrims.size();
+			zMin.resize(nPrims);
+			zMax.resize(nPrims);
+			for (size_t p = 0; p < nPrims; ++p)
 			{
-				ipos = MainOp->GetPos(pos[0],pos[1],pos[2]);
+				if (!this->GetPrimZRange(vPrims[p], zMin[p], zMax[p]))
+				{
+					zMin[p] = -1e300;
+					zMax[p] =  1e300;
+				}
+			}
+
+			const unsigned int xyOff = pos[0] + pos[1] * nx;
+			for (pos[2]=0; pos[2]<nz; ++pos[2])
+			{
+				const unsigned int ipos = xyOff + pos[2] * zStride;
+				const std::vector<CSPrimitives*>* active = &emptyPrims;
+				if (nPrims > 0)
+				{
+					const double zLo = discLines[2][pos[2] > 0 ? pos[2] - 1 : 0];
+					const double zHi = discLines[2][pos[2] + 1 < nz ? pos[2] + 1 : nz - 1];
+					zPrims.clear();
+					for (size_t p = 0; p < nPrims; ++p)
+						if (zMax[p] >= zLo && zMin[p] <= zHi)
+							zPrims.push_back(vPrims[p]);
+					if (!zPrims.empty())
+						active = &zPrims;
+				}
 				for (int n=0; n<3; ++n)
 				{
-					Calc_ECPos(n,pos,inEC,vPrims);
+					Calc_ECPos(n,pos,inEC,*active);
 					EC_C[n][ipos]=inEC[0];
 					EC_G[n][ipos]=inEC[1];
 					EC_L[n][ipos]=inEC[2];
@@ -1882,41 +2045,95 @@ double Operator::CalcTimestep_Var1()
 {
 	m_Used_TS_Name = std::string("Rennings_1");
 	dT=1e200;
-	double newT;
-	unsigned int pos[3];
 	unsigned int smallest_pos[3] = {0, 0, 0};
 	unsigned int smallest_n = 0;
-	unsigned int ipos;
-	unsigned int ipos_PM;
-	unsigned int ipos_PPM;
-	MainOp->SetReflection2Cell();
-	for (int n=0; n<3; ++n)
-	{
-		int nP = (n+1)%3;
-		int nPP = (n+2)%3;
+	const unsigned int nx = numLines[0];
+	const unsigned int ny = numLines[1];
+	const unsigned int nz = numLines[2];
+	const unsigned int stride[3] = {1, nx, nx * ny};
+	const unsigned int totalSlices = 3 * nz;
 
-		for (pos[2]=0; pos[2]<numLines[2]; ++pos[2])
+	struct ThreadMin {
+		double dT;
+		unsigned int pos[3];
+		unsigned int n;
+		ThreadMin() : dT(1e200), n(0) { pos[0] = pos[1] = pos[2] = 0; }
+	};
+	unsigned int nt = GetSetupThreads();
+	if (nt < 1) nt = 1;
+	if (nt > totalSlices) nt = totalSlices;
+	std::vector<ThreadMin> tmins(nt);
+
+	auto worker = [&](unsigned int tid) {
+		const unsigned int lo = (unsigned int)((size_t)totalSlices * tid / nt);
+		const unsigned int hi = (unsigned int)((size_t)totalSlices * (tid + 1) / nt);
+		double bestT = 1e200;
+		unsigned int bestPos[3] = {0, 0, 0};
+		unsigned int bestN = 0;
+
+		for (unsigned int slice = lo; slice < hi; ++slice)
 		{
-			for (pos[1]=0; pos[1]<numLines[1]; ++pos[1])
+			const int n = (int)(slice / nz);
+			const unsigned int k = slice % nz;
+			const int nP = (n+1)%3;
+			const int nPP = (n+2)%3;
+			const unsigned int zOff = k * stride[2];
+
+			for (unsigned int j = 0; j < ny; ++j)
 			{
-				for (pos[0]=0; pos[0]<numLines[0]; ++pos[0])
+				const unsigned int yzOff = zOff + j * stride[1];
+				for (unsigned int i = 0; i < nx; ++i)
 				{
-					ipos = MainOp->SetPos(pos[0],pos[1],pos[2]);
-					ipos_PM = MainOp->Shift(nP,-1);
-					MainOp->ResetShift();
-					ipos_PPM= MainOp->Shift(nPP,-1);
-					MainOp->ResetShift();
-					newT = 2/sqrt( ( 4/EC_L[nP][ipos] + 4/EC_L[nP][ipos_PPM] + 4/EC_L[nPP][ipos] + 4/EC_L[nPP][ipos_PM]) / EC_C[n][ipos] );
-					if ((newT<dT) && (newT>0.0))
+					const unsigned int pos[3] = {i, j, k};
+					const unsigned int ipos = yzOff + i;
+					const unsigned int dmP  = (pos[nP]  > 0) ? stride[nP]  : 0;
+					const unsigned int dmPP = (pos[nPP] > 0) ? stride[nPP] : 0;
+					const unsigned int ipos_PM  = ipos - dmP;
+					const unsigned int ipos_PPM = ipos - dmPP;
+					double newT = 2/sqrt( ( 4/EC_L[nP][ipos] + 4/EC_L[nP][ipos_PPM] + 4/EC_L[nPP][ipos] + 4/EC_L[nPP][ipos_PM]) / EC_C[n][ipos] );
+					if ((newT<bestT) && (newT>0.0))
 					{
-						dT=newT;
-						smallest_pos[0]=pos[0];smallest_pos[1]=pos[1];smallest_pos[2]=pos[2];
-						smallest_n = n;
+						bestT = newT;
+						bestPos[0]=i; bestPos[1]=j; bestPos[2]=k;
+						bestN = (unsigned int)n;
 					}
 				}
 			}
 		}
+		tmins[tid].dT = bestT;
+		tmins[tid].pos[0] = bestPos[0];
+		tmins[tid].pos[1] = bestPos[1];
+		tmins[tid].pos[2] = bestPos[2];
+		tmins[tid].n = bestN;
+	};
+
+	if (nt == 1)
+	{
+		worker(0);
 	}
+	else
+	{
+		std::vector<std::thread> threads;
+		threads.reserve(nt - 1);
+		for (unsigned int t = 0; t + 1 < nt; ++t)
+			threads.emplace_back(worker, t);
+		worker(nt - 1);
+		for (size_t i = 0; i < threads.size(); ++i)
+			threads[i].join();
+	}
+
+	for (unsigned int t = 0; t < nt; ++t)
+	{
+		if ((tmins[t].dT < dT) && (tmins[t].dT > 0.0))
+		{
+			dT = tmins[t].dT;
+			smallest_pos[0] = tmins[t].pos[0];
+			smallest_pos[1] = tmins[t].pos[1];
+			smallest_pos[2] = tmins[t].pos[2];
+			smallest_n = tmins[t].n;
+		}
+	}
+
 	if (dT==0)
 	{
 		throw std::runtime_error("Operator::CalcTimestep: Timestep is zero... this is not supposed to happen!");
@@ -1944,65 +2161,123 @@ double Operator::CalcTimestep_Var3()
 {
 	dT=1e200;
 	m_Used_TS_Name = std::string("Rennings_2");
-	double newT;
-	unsigned int pos[3];
 	unsigned int smallest_pos[3] = {0, 0, 0};
 	unsigned int smallest_n = 0;
-	unsigned int ipos;
-	double w_total=0;
-	double wqp=0,wt1=0,wt2=0;
-	double wt_4[4]={0,0,0,0};
-	MainOp->SetReflection2Cell();
-	for (int n=0; n<3; ++n)
-	{
-		int nP = (n+1)%3;
-		int nPP = (n+2)%3;
+	const unsigned int nx = numLines[0];
+	const unsigned int ny = numLines[1];
+	const unsigned int nz = numLines[2];
+	const unsigned int stride[3] = {1, nx, nx * ny};
+	const unsigned int totalSlices = 3 * nz;
 
-		for (pos[2]=0; pos[2]<numLines[2]; ++pos[2])
+	struct ThreadMin {
+		double dT;
+		unsigned int pos[3];
+		unsigned int n;
+		ThreadMin() : dT(1e200), n(0) { pos[0] = pos[1] = pos[2] = 0; }
+	};
+	unsigned int nt = GetSetupThreads();
+	if (nt < 1) nt = 1;
+	if (nt > totalSlices) nt = totalSlices;
+	std::vector<ThreadMin> tmins(nt);
+
+	auto worker = [&](unsigned int tid) {
+		const unsigned int lo = (unsigned int)((size_t)totalSlices * tid / nt);
+		const unsigned int hi = (unsigned int)((size_t)totalSlices * (tid + 1) / nt);
+		double bestT = 1e200;
+		unsigned int bestPos[3] = {0, 0, 0};
+		unsigned int bestN = 0;
+		double wt_4[4] = {0, 0, 0, 0};
+
+		for (unsigned int slice = lo; slice < hi; ++slice)
 		{
-			for (pos[1]=0; pos[1]<numLines[1]; ++pos[1])
+			const int n = (int)(slice / nz);
+			const unsigned int k = slice % nz;
+			const int nP = (n+1)%3;
+			const int nPP = (n+2)%3;
+			const unsigned int zOff = k * stride[2];
+
+			for (unsigned int j = 0; j < ny; ++j)
 			{
-				for (pos[0]=0; pos[0]<numLines[0]; ++pos[0])
+				const unsigned int yzOff = zOff + j * stride[1];
+				for (unsigned int i = 0; i < nx; ++i)
 				{
-					MainOp->ResetShift();
-					ipos = MainOp->SetPos(pos[0],pos[1],pos[2]);
-					wqp  = 1/(EC_L[nPP][ipos]*EC_C[n][MainOp->GetShiftedPos(nP ,1)]) + 1/(EC_L[nPP][ipos]*EC_C[n][ipos]);
-					wqp += 1/(EC_L[nP ][ipos]*EC_C[n][MainOp->GetShiftedPos(nPP,1)]) + 1/(EC_L[nP ][ipos]*EC_C[n][ipos]);
-					ipos = MainOp->Shift(nP,-1);
-					wqp += 1/(EC_L[nPP][ipos]*EC_C[n][MainOp->GetShiftedPos(nP ,1)]) + 1/(EC_L[nPP][ipos]*EC_C[n][ipos]);
-					ipos = MainOp->Shift(nPP,-1);
-					wqp += 1/(EC_L[nP ][ipos]*EC_C[n][MainOp->GetShiftedPos(nPP,1)]) + 1/(EC_L[nP ][ipos]*EC_C[n][ipos]);
+					const unsigned int pos[3] = {i, j, k};
+					const unsigned int ipos0 = yzOff + i;
+					const unsigned int dmP  = (pos[nP]  > 0) ? stride[nP]  : 0;
+					const unsigned int dmPP = (pos[nPP] > 0) ? stride[nPP] : 0;
+					const unsigned int dpN  = (pos[n]   + 1 < numLines[n])   ? stride[n]   : 0;
+					const unsigned int dpP  = (pos[nP]  + 1 < numLines[nP])  ? stride[nP]  : 0;
+					const unsigned int dpPP = (pos[nPP] + 1 < numLines[nPP]) ? stride[nPP] : 0;
 
-					MainOp->ResetShift();
-					ipos = MainOp->SetPos(pos[0],pos[1],pos[2]);
-					wt_4[0] = 1/(EC_L[nPP][ipos]						  *EC_C[nP ][ipos]);
-					wt_4[1] = 1/(EC_L[nPP][MainOp->GetShiftedPos(nP ,-1)] *EC_C[nP ][ipos]);
-					wt_4[2] = 1/(EC_L[nP ][ipos]						  *EC_C[nPP][ipos]);
-					wt_4[3] = 1/(EC_L[nP ][MainOp->GetShiftedPos(nPP,-1)] *EC_C[nPP][ipos]);
+					const unsigned int ipos_nPM = ipos0 - dmP;
+					const unsigned int ipos_nPPM = ipos0 - dmPP;
+					const unsigned int ipos_nPM_nPPM = ipos_nPM - dmPP;
+					const unsigned int ipos_nP1 = ipos0 + dpN;
 
-					wt1 = wt_4[0]+wt_4[1]+wt_4[2]+wt_4[3] - 2*min(wt_4,4);
+					double wqp  = 1/(EC_L[nPP][ipos0]*EC_C[n][ipos0 + dpP]) + 1/(EC_L[nPP][ipos0]*EC_C[n][ipos0]);
+					wqp += 1/(EC_L[nP ][ipos0]*EC_C[n][ipos0 + dpPP]) + 1/(EC_L[nP ][ipos0]*EC_C[n][ipos0]);
+					wqp += 1/(EC_L[nPP][ipos_nPM]*EC_C[n][ipos0]) + 1/(EC_L[nPP][ipos_nPM]*EC_C[n][ipos_nPM]);
+					wqp += 1/(EC_L[nP ][ipos_nPM_nPPM]*EC_C[n][ipos_nPM]) + 1/(EC_L[nP ][ipos_nPM_nPPM]*EC_C[n][ipos_nPM_nPPM]);
 
-					MainOp->ResetShift();
-					ipos = MainOp->SetPos(pos[0],pos[1],pos[2]);
-					wt_4[0] = 1/(EC_L[nPP][ipos]						  *EC_C[nP ][MainOp->GetShiftedPos(n,1)]);
-					wt_4[1] = 1/(EC_L[nPP][MainOp->GetShiftedPos(nP ,-1)] *EC_C[nP ][MainOp->GetShiftedPos(n,1)]);
-					wt_4[2] = 1/(EC_L[nP ][ipos]						  *EC_C[nPP][MainOp->GetShiftedPos(n,1)]);
-					wt_4[3] = 1/(EC_L[nP ][MainOp->GetShiftedPos(nPP,-1)] *EC_C[nPP][MainOp->GetShiftedPos(n,1)]);
+					wt_4[0] = 1/(EC_L[nPP][ipos0]    *EC_C[nP ][ipos0]);
+					wt_4[1] = 1/(EC_L[nPP][ipos_nPM] *EC_C[nP ][ipos0]);
+					wt_4[2] = 1/(EC_L[nP ][ipos0]    *EC_C[nPP][ipos0]);
+					wt_4[3] = 1/(EC_L[nP ][ipos_nPPM]*EC_C[nPP][ipos0]);
 
-					wt2 = wt_4[0]+wt_4[1]+wt_4[2]+wt_4[3] - 2*min(wt_4,4);
+					double wt1 = wt_4[0]+wt_4[1]+wt_4[2]+wt_4[3] - 2*min(wt_4,4);
 
-					w_total = wqp + wt1 + wt2;
-					newT = 2/sqrt( w_total );
-					if ((newT<dT) && (newT>0.0))
+					wt_4[0] = 1/(EC_L[nPP][ipos0]    *EC_C[nP ][ipos_nP1]);
+					wt_4[1] = 1/(EC_L[nPP][ipos_nPM] *EC_C[nP ][ipos_nP1]);
+					wt_4[2] = 1/(EC_L[nP ][ipos0]    *EC_C[nPP][ipos_nP1]);
+					wt_4[3] = 1/(EC_L[nP ][ipos_nPPM]*EC_C[nPP][ipos_nP1]);
+
+					double wt2 = wt_4[0]+wt_4[1]+wt_4[2]+wt_4[3] - 2*min(wt_4,4);
+
+					double w_total = wqp + wt1 + wt2;
+					double newT = 2/sqrt( w_total );
+					if ((newT<bestT) && (newT>0.0))
 					{
-						dT=newT;
-						smallest_pos[0]=pos[0];smallest_pos[1]=pos[1];smallest_pos[2]=pos[2];
-						smallest_n = n;
+						bestT = newT;
+						bestPos[0]=i; bestPos[1]=j; bestPos[2]=k;
+						bestN = (unsigned int)n;
 					}
 				}
 			}
 		}
+		tmins[tid].dT = bestT;
+		tmins[tid].pos[0] = bestPos[0];
+		tmins[tid].pos[1] = bestPos[1];
+		tmins[tid].pos[2] = bestPos[2];
+		tmins[tid].n = bestN;
+	};
+
+	if (nt == 1)
+	{
+		worker(0);
 	}
+	else
+	{
+		std::vector<std::thread> threads;
+		threads.reserve(nt - 1);
+		for (unsigned int t = 0; t + 1 < nt; ++t)
+			threads.emplace_back(worker, t);
+		worker(nt - 1);
+		for (size_t i = 0; i < threads.size(); ++i)
+			threads[i].join();
+	}
+
+	for (unsigned int t = 0; t < nt; ++t)
+	{
+		if ((tmins[t].dT < dT) && (tmins[t].dT > 0.0))
+		{
+			dT = tmins[t].dT;
+			smallest_pos[0] = tmins[t].pos[0];
+			smallest_pos[1] = tmins[t].pos[1];
+			smallest_pos[2] = tmins[t].pos[2];
+			smallest_n = tmins[t].n;
+		}
+	}
+
 	if (dT==0)
 	{
 		throw std::runtime_error("Operator::CalcTimestep: Timestep is zero... this is not supposed to happen!");
@@ -2039,6 +2314,17 @@ void Operator::CalcPEC_Range(unsigned int startX, unsigned int stopX, unsigned i
 				pos[0], pos[1], -1,
 				(CSProperties::PropertyType)(CSProperties::MATERIAL | CSProperties::METAL)
 			);
+			bool hasMetal = false;
+			for (size_t p = 0; p < vPrims.size(); ++p)
+			{
+				if (vPrims[p]->GetProperty() && vPrims[p]->GetProperty()->GetType() == CSProperties::METAL)
+				{
+					hasMetal = true;
+					break;
+				}
+			}
+			if (!hasMetal)
+				continue;
 
 			for (pos[2]=0; pos[2]<numLines[2]; ++pos[2])
 			{

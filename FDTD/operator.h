@@ -18,6 +18,9 @@
 #ifndef OPERATOR_H
 #define OPERATOR_H
 
+#include <functional>
+#include <unordered_map>
+#include <utility>
 #include "tools/AdrOp.h"
 #include "tools/constants.h"
 #include "excitation.h"
@@ -238,7 +241,16 @@ public:
 		CSProperties::PropertyType type=CSProperties::ANY
 	) const;
 
+	//! Number of worker threads available during operator setup (1 for serial operators).
+	virtual unsigned int GetSetupThreads() const {return 1;}
+	//! Split [0, count) into consecutive ranges across GetSetupThreads() threads.
+	void ParallelFor(unsigned int count, const std::function<void(unsigned int, unsigned int)>& fn) const;
+
+	//! Get cached z-extent [zMin, zMax] of a primitive (populated serially before parallel setup).
+	bool GetPrimZRange(CSPrimitives* prim, double& zMin, double& zMax) const;
+
 protected:
+	std::unordered_map<CSPrimitives*, std::pair<double,double> > m_PrimZRange;
 	//! use New() for creating a new Operator
 	Operator();
 
@@ -277,7 +289,7 @@ protected:
 	virtual bool Calc_ECPos(
 		int ny,
 		const unsigned int* pos,
-		double* EC, std::vector<CSPrimitives *> vPrims
+		double* EC, const std::vector<CSPrimitives*>& vPrims
 	) const;
 
 	//! Get the FDTD raw disc delta, needed by Calc_EffMatPos() \sa Calc_EffMatPos
@@ -293,7 +305,19 @@ protected:
 		int ny,
 		const double coords[3],
 		int MatType,
-		std::vector<CSPrimitives*> vPrims,
+		const std::vector<CSPrimitives*>& vPrims,
+		bool markAsUsed=true
+	) const;
+
+	//! Fetch two material properties at the same coordinate with a single CSX lookup.
+	virtual void GetMaterialPair(
+		int ny,
+		const double coords[3],
+		int MatTypeA,
+		int MatTypeB,
+		const std::vector<CSPrimitives*>& vPrims,
+		double& valA,
+		double& valB,
 		bool markAsUsed=true
 	) const;
 
@@ -304,21 +328,21 @@ protected:
 		int ny,
 		const unsigned int* pos,
 		double* EffMat,
-		std::vector<CSPrimitives*> vPrims
+		const std::vector<CSPrimitives*>& vPrims
 	) const;
 
 	virtual bool AverageMatCellCenter(
 		int ny,
 		const unsigned int* pos,
 		double* EffMat,
-		std::vector<CSPrimitives*> vPrims
+		const std::vector<CSPrimitives*>& vPrims
 	) const;
 
 	virtual bool AverageMatQuarterCell(
 		int ny,
 		const unsigned int* pos,
 		double* EffMat,
-		std::vector<CSPrimitives*> vPrims
+		const std::vector<CSPrimitives*>& vPrims
 	) const;
 
 	//! Calc operator at certain \a pos

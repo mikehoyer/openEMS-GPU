@@ -94,6 +94,7 @@ protected:
 	FunctionParser* m_GradingFunction;
 
 	void CalcGradingKappa(int ny, unsigned int pos[3], double Zm, double kappa_v[3], double kappa_i[3]);
+	void CalcGradingKappa(FunctionParser& gradFunc, int ny, unsigned int pos[3], double Zm, double kappa_v[3], double kappa_i[3]) const;
 
 	void DeleteOp();
 

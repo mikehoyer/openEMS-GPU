@@ -15,6 +15,8 @@
 *	along with this program.  If not, see <http://www.gnu.org/licenses/>.
 */
 
+#include <thread>
+#include <unordered_map>
 #include "operator_ext_conductingsheet.h"
 #include "tools/arraylib/array_nijk.h"
 #include "tools/constants.h"
@@ -53,96 +55,191 @@ bool Operator_Ext_ConductingSheet::BuildExtension()
 	ArrayLib::ArrayNIJK<float> Conductivity("Conductivity", numLines);
 	ArrayLib::ArrayNIJK<float> Thickness("Thickness", numLines);
 
-	CSPrimitives* cs_sheet = NULL;
-	double box[6];
-	int nP, nPP;
-	bool b_pos_on;
-	bool disable_pos;
-	for (pos[0]=0; pos[0]<numLines[0]; ++pos[0])
+	// Precompute primitive dimensions and bounding boxes on the main thread
+	// because CSPrimitives::GetDimension()/GetBoundBox() mutate cached fields.
+	struct SheetGeom {
+		int dim;
+		double box[6];
+	};
+	std::unordered_map<CSPrimitives*, SheetGeom> sheetGeom;
 	{
-		for (pos[1]=0; pos[1]<numLines[1]; ++pos[1])
+		std::vector<CSPrimitives*> allPrims = m_Op->GetGeometryCSX()->GetAllPrimitives(false, CSProperties::METAL);
+		for (size_t p = 0; p < allPrims.size(); ++p)
 		{
-			std::vector<CSPrimitives*> vPrims = m_Op->GetPrimitivesBoundBox(
-				pos[0], pos[1], -1,
-				(CSProperties::PropertyType)(CSProperties::MATERIAL | CSProperties::METAL)
-			);
-
-			for (pos[2]=0; pos[2]<numLines[2]; ++pos[2])
+			if (allPrims[p]->GetProperty() && dynamic_cast<CSPropConductingSheet*>(allPrims[p]->GetProperty()))
 			{
-				b_pos_on = false;
-				disable_pos = false;
-				// disable conducting sheet model inside the boundary conditions, especially inside a pml
-				for (int m=0;m<3;++m)
-					if ((pos[m]<=(unsigned int)m_Op->GetBCSize(2*m)) || (pos[m]>=(numLines[m]-m_Op->GetBCSize(2*m+1)-1)))
-						disable_pos = true;
+				SheetGeom g;
+				g.dim = allPrims[p]->GetDimension();
+				allPrims[p]->GetBoundBox(g.box);
+				sheetGeom[allPrims[p]] = g;
+			}
+		}
+	}
 
-				for (int n=0; n<3; ++n)
+	unsigned int nt = m_Op->GetSetupThreads();
+	if (nt < 1) nt = 1;
+	if (nt > numLines[0]) nt = numLines[0];
+
+	struct CSThreadOut {
+		std::vector<unsigned int> v_pos[3];
+		unsigned int nr_pec[3];
+		bool failed;
+		CSThreadOut() : failed(false) { nr_pec[0] = nr_pec[1] = nr_pec[2] = 0; }
+	};
+	std::vector<CSThreadOut> tOut(nt);
+
+	auto scanRange = [&](unsigned int tid, unsigned int xLo, unsigned int xHi) {
+		CSThreadOut& out = tOut[tid];
+		unsigned int lpos[3];
+		double lcoord[3];
+		CSPrimitives* lsheet = NULL;
+		for (lpos[0] = xLo; lpos[0] < xHi; ++lpos[0])
+		{
+			for (lpos[1] = 0; lpos[1] < numLines[1]; ++lpos[1])
+			{
+				std::vector<CSPrimitives*> vPrims = m_Op->GetPrimitivesBoundBox(
+					lpos[0], lpos[1], -1,
+					(CSProperties::PropertyType)(CSProperties::MATERIAL | CSProperties::METAL)
+				);
+				bool hasCS = false;
+				for (size_t p = 0; p < vPrims.size(); ++p)
 				{
-					nP = (n+1)%3;
-					nPP = (n+2)%3;
-
-					tanDir(n, pos[0], pos[1], pos[2]) = -1; //deactivate by default
-					Conductivity(n, pos[0], pos[1], pos[2]) = 0; //deactivate by default
-					Thickness(n, pos[0], pos[1], pos[2]) = 0; //deactivate by default
-
-					if (m_Op->GetYeeCoords(n,pos,coord,false)==false)
-						continue;
-
-					// Ez at r==0 not supported --> set to PEC
-					if (m_CC_R0_included && (n==2) && (pos[0]==0))
-						disable_pos = true;
-
-//					CSProperties* prop = m_Op->GetGeometryCSX()->GetPropertyByCoordPriority(coord,(CSProperties::PropertyType)(CSProperties::METAL | CSProperties::MATERIAL), false, &cs_sheet);
-					CSProperties* prop = m_Op->GetGeometryCSX()->GetPropertyByCoordPriority(coord, vPrims, false, &cs_sheet);
-					CSPropConductingSheet* cs_prop = dynamic_cast<CSPropConductingSheet*>(prop);
-					if (cs_prop)
+					if (sheetGeom.find(vPrims[p]) != sheetGeom.end())
 					{
-						if (cs_sheet==NULL)
-							return false; //sanity check, this should never happen
-						if (cs_sheet->GetDimension()!=2)
-						{
-							cerr << "Operator_Ext_ConductingSheet::BuildExtension: A conducting sheet primitive (ID: " << cs_sheet->GetID() << ") with dimension: " << cs_sheet->GetDimension() << " found, fallback to PEC!" << endl;
-							m_Op->SetVV(n,pos[0],pos[1],pos[2], 0 );
-							m_Op->SetVI(n,pos[0],pos[1],pos[2], 0 );
-							++m_Op->m_Nr_PEC[n];
-							continue;
-						}
-						cs_sheet->SetPrimitiveUsed(true);
-
-						if (disable_pos)
-						{
-							m_Op->SetVV(n,pos[0],pos[1],pos[2], 0 );
-							m_Op->SetVI(n,pos[0],pos[1],pos[2], 0 );
-							++m_Op->m_Nr_PEC[n];
-							continue;
-						}
-
-						Conductivity(n, pos[0], pos[1], pos[2]) = cs_prop->GetConductivity();
-						Thickness(n, pos[0], pos[1], pos[2]) = cs_prop->GetThickness();
-
-						if ((Conductivity(n, pos[0], pos[1], pos[2])<=0) || (Thickness(n, pos[0], pos[1], pos[2])<=0))
-						{
-							cerr << "Operator_Ext_ConductingSheet::BuildExtension: Warning: Zero conductivity or thickness detected... fallback to PEC!" << endl;
-							m_Op->SetVV(n,pos[0],pos[1],pos[2], 0 );
-							m_Op->SetVI(n,pos[0],pos[1],pos[2], 0 );
-							++m_Op->m_Nr_PEC[n];
-							continue;
-						}
-
-						cs_sheet->GetBoundBox(box);
-						if (box[2*nP]!=box[2*nP+1])
-							tanDir(n, pos[0], pos[1], pos[2]) = nP;
-						if (box[2*nPP]!=box[2*nPP+1])
-							tanDir(n, pos[0], pos[1], pos[2]) = nPP;
-						b_pos_on = true;
+						hasCS = true;
+						break;
 					}
 				}
-				if (b_pos_on)
+				if (!hasCS)
 				{
-					for (int n=0; n<3; ++n)
-						v_pos[n].push_back(pos[n]);
+					for (lpos[2] = 0; lpos[2] < numLines[2]; ++lpos[2])
+					{
+						for (int n = 0; n < 3; ++n)
+						{
+							tanDir(n, lpos[0], lpos[1], lpos[2]) = -1;
+							Conductivity(n, lpos[0], lpos[1], lpos[2]) = 0;
+							Thickness(n, lpos[0], lpos[1], lpos[2]) = 0;
+						}
+					}
+					continue;
+				}
+
+				for (lpos[2] = 0; lpos[2] < numLines[2]; ++lpos[2])
+				{
+					bool b_pos_on = false;
+					bool disable_pos = false;
+					// disable conducting sheet model inside the boundary conditions, especially inside a pml
+					for (int m = 0; m < 3; ++m)
+						if ((lpos[m] <= (unsigned int)m_Op->GetBCSize(2*m)) || (lpos[m] >= (numLines[m] - m_Op->GetBCSize(2*m+1) - 1)))
+							disable_pos = true;
+
+					for (int n = 0; n < 3; ++n)
+					{
+						const int nP = (n+1)%3;
+						const int nPP = (n+2)%3;
+
+						tanDir(n, lpos[0], lpos[1], lpos[2]) = -1; //deactivate by default
+						Conductivity(n, lpos[0], lpos[1], lpos[2]) = 0; //deactivate by default
+						Thickness(n, lpos[0], lpos[1], lpos[2]) = 0; //deactivate by default
+
+						if (m_Op->GetYeeCoords(n, lpos, lcoord, false) == false)
+							continue;
+
+						// Ez at r==0 not supported --> set to PEC
+						if (m_CC_R0_included && (n == 2) && (lpos[0] == 0))
+							disable_pos = true;
+
+						lsheet = NULL;
+						CSProperties* prop = m_Op->GetGeometryCSX()->GetPropertyByCoordPriority(lcoord, vPrims, false, &lsheet);
+						CSPropConductingSheet* cs_prop = dynamic_cast<CSPropConductingSheet*>(prop);
+						if (cs_prop)
+						{
+							if (lsheet == NULL)
+							{
+								out.failed = true;
+								return;
+							}
+							std::unordered_map<CSPrimitives*, SheetGeom>::const_iterator git = sheetGeom.find(lsheet);
+							if (git == sheetGeom.end())
+							{
+								out.failed = true;
+								return;
+							}
+							const SheetGeom& sg = git->second;
+							if (sg.dim != 2)
+							{
+								cerr << "Operator_Ext_ConductingSheet::BuildExtension: A conducting sheet primitive (ID: " << lsheet->GetID() << ") with dimension: " << sg.dim << " found, fallback to PEC!" << endl;
+								m_Op->SetVV(n, lpos[0], lpos[1], lpos[2], 0);
+								m_Op->SetVI(n, lpos[0], lpos[1], lpos[2], 0);
+								++out.nr_pec[n];
+								continue;
+							}
+							lsheet->SetPrimitiveUsed(true);
+
+							if (disable_pos)
+							{
+								m_Op->SetVV(n, lpos[0], lpos[1], lpos[2], 0);
+								m_Op->SetVI(n, lpos[0], lpos[1], lpos[2], 0);
+								++out.nr_pec[n];
+								continue;
+							}
+
+							Conductivity(n, lpos[0], lpos[1], lpos[2]) = cs_prop->GetConductivity();
+							Thickness(n, lpos[0], lpos[1], lpos[2]) = cs_prop->GetThickness();
+
+							if ((Conductivity(n, lpos[0], lpos[1], lpos[2]) <= 0) || (Thickness(n, lpos[0], lpos[1], lpos[2]) <= 0))
+							{
+								cerr << "Operator_Ext_ConductingSheet::BuildExtension: Warning: Zero conductivity or thickness detected... fallback to PEC!" << endl;
+								m_Op->SetVV(n, lpos[0], lpos[1], lpos[2], 0);
+								m_Op->SetVI(n, lpos[0], lpos[1], lpos[2], 0);
+								++out.nr_pec[n];
+								continue;
+							}
+
+							if (sg.box[2*nP] != sg.box[2*nP+1])
+								tanDir(n, lpos[0], lpos[1], lpos[2]) = nP;
+							if (sg.box[2*nPP] != sg.box[2*nPP+1])
+								tanDir(n, lpos[0], lpos[1], lpos[2]) = nPP;
+							b_pos_on = true;
+						}
+					}
+					if (b_pos_on)
+					{
+						for (int n = 0; n < 3; ++n)
+							out.v_pos[n].push_back(lpos[n]);
+					}
 				}
 			}
+		}
+	};
+
+	if (nt == 1)
+	{
+		scanRange(0, 0, numLines[0]);
+	}
+	else
+	{
+		std::vector<std::thread> threads;
+		threads.reserve(nt - 1);
+		for (unsigned int t = 0; t + 1 < nt; ++t)
+		{
+			const unsigned int xLo = (unsigned int)((size_t)numLines[0] * t / nt);
+			const unsigned int xHi = (unsigned int)((size_t)numLines[0] * (t + 1) / nt);
+			threads.emplace_back(scanRange, t, xLo, xHi);
+		}
+		scanRange(nt - 1, (unsigned int)((size_t)numLines[0] * (nt - 1) / nt), numLines[0]);
+		for (size_t i = 0; i < threads.size(); ++i)
+			threads[i].join();
+	}
+
+	for (unsigned int t = 0; t < nt; ++t)
+	{
+		if (tOut[t].failed)
+			return false;
+		for (int n = 0; n < 3; ++n)
+		{
+			m_Op->m_Nr_PEC[n] += tOut[t].nr_pec[n];
+			v_pos[n].insert(v_pos[n].end(), tOut[t].v_pos[n].begin(), tOut[t].v_pos[n].end());
 		}
 	}
 

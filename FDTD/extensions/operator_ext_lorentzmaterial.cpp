@@ -15,6 +15,7 @@
 *	along with this program.  If not, see <http://www.gnu.org/licenses/>.
 */
 
+#include <thread>
 #include "operator_ext_lorentzmaterial.h"
 #include "engine_ext_lorentzmaterial.h"
 #include "operator_ext_cylinder.h"
@@ -188,139 +189,203 @@ bool Operator_Ext_LorentzMaterial::BuildExtension()
 			i_Lor[n].clear();
 		}
 
-		for (pos[0]=0; pos[0]<numLines[0]; ++pos[0])
-		{
-			for (pos[1]=0; pos[1]<numLines[1]; ++pos[1])
+		unsigned int nt = m_Op->GetSetupThreads();
+		if (nt < 1) nt = 1;
+		if (nt > numLines[0]) nt = numLines[0];
+
+		struct LorThreadOut {
+			std::vector<unsigned int> v_pos[3];
+			std::vector<double> v_int[3], v_ext[3], i_int[3], i_ext[3], v_Lor[3], i_Lor[3];
+			bool volt_ADE_On, curr_ADE_On, volt_Lor_ADE_On, curr_Lor_ADE_On;
+			LorThreadOut() : volt_ADE_On(false), curr_ADE_On(false), volt_Lor_ADE_On(false), curr_Lor_ADE_On(false) {}
+		};
+		std::vector<LorThreadOut> tOut(nt);
+
+		auto scanRange = [&](unsigned int tid, unsigned int xLo, unsigned int xHi) {
+			LorThreadOut& out = tOut[tid];
+			unsigned int lpos[3];
+			double lcoord[3];
+			double lL_D[3], lR_D[3], lC_L[3];
+			double lC_D[3], lG_D[3], lL_L[3];
+
+			for (lpos[0] = xLo; lpos[0] < xHi; ++lpos[0])
 			{
-				std::vector<CSPrimitives*> vPrims = m_Op->GetPrimitivesBoundBox(
-					pos[0], pos[1], -1,
-					(CSProperties::PropertyType)(CSProperties::MATERIAL | CSProperties::METAL)
-				);
-
-				for (pos[2]=0; pos[2]<numLines[2]; ++pos[2])
+				for (lpos[1] = 0; lpos[1] < numLines[1]; ++lpos[1])
 				{
-					unsigned int index = m_Op->MainOp->SetPos(pos[0],pos[1],pos[2]);
-					//calc epsilon lorentz material
-					b_pos_on = false;
-					for (int n=0; n<3; ++n)
+					std::vector<CSPrimitives*> vPrims = m_Op->GetPrimitivesBoundBox(
+						lpos[0], lpos[1], -1,
+						(CSProperties::PropertyType)(CSProperties::MATERIAL | CSProperties::METAL)
+					);
+					bool hasLor = false;
+					for (size_t p = 0; p < vPrims.size(); ++p)
 					{
-						L_D[n]=0;
-						R_D[n]=0;
-						C_L[n]=0;
-						if (m_Op->GetYeeCoords(n,pos,coord,false)==false)
-							continue;
-						if (m_CC_R0_included && (n==2) && (pos[0]==0))
-							coord[1] = m_Op->GetDiscLine(1,0);
-
-						if (m_Op->GetVI(n,pos[0],pos[1],pos[2])==0)
-							continue;
-
-//						CSProperties* prop = m_Op->GetGeometryCSX()->GetPropertyByCoordPriority(coord,(CSProperties::PropertyType)(CSProperties::METAL | CSProperties::MATERIAL), true);
-						CSProperties* prop = m_Op->GetGeometryCSX()->GetPropertyByCoordPriority(coord, vPrims, true);
-
-						if (prop==NULL) continue;
-
-						if ((mat = prop->ToLorentzMaterial()))
+						if (vPrims[p]->GetProperty() && vPrims[p]->GetProperty()->ToLorentzMaterial())
 						{
-							w_plasma = mat->GetEpsPlasmaFreqWeighted(order,n,coord) * 2 * PI;
-							if ((w_plasma>0) && (m_Op->EC_C[n][index]>0))
-							{
-								b_pos_on = true;
-								m_volt_ADE_On[order] = true;
-								L_D[n] = 1/(w_plasma*w_plasma*m_Op->EC_C[n][index]);
-							}
-							t_relax = mat->GetEpsRelaxTimeWeighted(order,n,coord);
-							if ((t_relax>0) && m_volt_ADE_On[order])
-							{
-								R_D[n] = L_D[n]/t_relax;
-							}
-							w_Lor_Pol = mat->GetEpsLorPoleFreqWeighted(order,n,coord) * 2 * PI;
-							if ((w_Lor_Pol>0) && (L_D[n]>0))
-							{
-								m_volt_Lor_ADE_On[order] = true;
-								C_L[n] = 1/(w_Lor_Pol*w_Lor_Pol*L_D[n]);
-							}
+							hasLor = true;
+							break;
 						}
 					}
+					if (!hasLor)
+						continue;
 
-					for (int n=0; n<3; ++n)
+					for (lpos[2] = 0; lpos[2] < numLines[2]; ++lpos[2])
 					{
-						C_D[n]=0;
-						G_D[n]=0;
-						L_L[n]=0;
-						if (m_Op->GetYeeCoords(n,pos,coord,true)==false)
-							continue;
-						if (m_Op->GetIV(n,pos[0],pos[1],pos[2])==0)
-							continue;
-
-//						CSProperties* prop = m_Op->GetGeometryCSX()->GetPropertyByCoordPriority(coord,(CSProperties::PropertyType)(CSProperties::METAL | CSProperties::MATERIAL), true);
-						CSProperties* prop = m_Op->GetGeometryCSX()->GetPropertyByCoordPriority(coord, vPrims, true);
-
-						if (prop==NULL) continue;
-
-						if ((mat = prop->ToLorentzMaterial()))
+						const unsigned int index = lpos[0] + lpos[1] * numLines[0] + lpos[2] * numLines[0] * numLines[1];
+						bool lb_pos_on = false;
+						for (int n = 0; n < 3; ++n)
 						{
-							w_plasma = mat->GetMuePlasmaFreqWeighted(order,n,coord) * 2 * PI;
-							if ((w_plasma>0) && (m_Op->EC_L[n][index]>0))
+							lL_D[n] = 0;
+							lR_D[n] = 0;
+							lC_L[n] = 0;
+							if (m_Op->GetYeeCoords(n, lpos, lcoord, false) == false)
+								continue;
+							if (m_CC_R0_included && (n == 2) && (lpos[0] == 0))
+								lcoord[1] = m_Op->GetDiscLine(1, 0);
+
+							if (m_Op->GetVI(n, lpos[0], lpos[1], lpos[2]) == 0)
+								continue;
+
+							CSProperties* prop = m_Op->GetGeometryCSX()->GetPropertyByCoordPriority(lcoord, vPrims, true);
+							if (prop == NULL) continue;
+
+							CSPropLorentzMaterial* lmat = prop->ToLorentzMaterial();
+							if (lmat)
 							{
-								b_pos_on = true;
-								m_curr_ADE_On[order] = true;
-								C_D[n] = 1/(w_plasma*w_plasma*m_Op->EC_L[n][index]);
-							}
-							t_relax = mat->GetMueRelaxTimeWeighted(order,n,coord);
-							if ((t_relax>0) && m_curr_ADE_On[order])
-							{
-								G_D[n] = C_D[n]/t_relax;
-							}
-							w_Lor_Pol = mat->GetMueLorPoleFreqWeighted(order,n,coord) * 2 * PI;
-							if ((w_Lor_Pol>0) && (C_D[n]>0))
-							{
-								m_curr_Lor_ADE_On[order] = true;
-								L_L[n] = 1/(w_Lor_Pol*w_Lor_Pol*C_D[n]);
+								double lw_plasma = lmat->GetEpsPlasmaFreqWeighted(order, n, lcoord) * 2 * PI;
+								if ((lw_plasma > 0) && (m_Op->EC_C[n][index] > 0))
+								{
+									lb_pos_on = true;
+									out.volt_ADE_On = true;
+									lL_D[n] = 1 / (lw_plasma * lw_plasma * m_Op->EC_C[n][index]);
+								}
+								double lt_relax = lmat->GetEpsRelaxTimeWeighted(order, n, lcoord);
+								if ((lt_relax > 0) && (lL_D[n] > 0))
+								{
+									lR_D[n] = lL_D[n] / lt_relax;
+								}
+								double lw_Lor_Pol = lmat->GetEpsLorPoleFreqWeighted(order, n, lcoord) * 2 * PI;
+								if ((lw_Lor_Pol > 0) && (lL_D[n] > 0))
+								{
+									out.volt_Lor_ADE_On = true;
+									lC_L[n] = 1 / (lw_Lor_Pol * lw_Lor_Pol * lL_D[n]);
+								}
 							}
 						}
-					}
 
-					if (b_pos_on) //this position has active drude material
-					{
-						for (unsigned int n=0; n<3; ++n)
+						for (int n = 0; n < 3; ++n)
 						{
-							v_pos[n].push_back(pos[n]);
-							if (L_D[n]>0)
+							lC_D[n] = 0;
+							lG_D[n] = 0;
+							lL_L[n] = 0;
+							if (m_Op->GetYeeCoords(n, lpos, lcoord, true) == false)
+								continue;
+							if (m_Op->GetIV(n, lpos[0], lpos[1], lpos[2]) == 0)
+								continue;
+
+							CSProperties* prop = m_Op->GetGeometryCSX()->GetPropertyByCoordPriority(lcoord, vPrims, true);
+							if (prop == NULL) continue;
+
+							CSPropLorentzMaterial* lmat = prop->ToLorentzMaterial();
+							if (lmat)
 							{
-								v_int[n].push_back((2.0*L_D[n]-dT*R_D[n])/(2.0*L_D[n]+dT*R_D[n]));
-								// check for r==0 in clyindrical coords and get special VI coefficient
-								if (m_CC_R0_included && n==2 && pos[0]==0)
-									v_ext[n].push_back(dT/(L_D[n]+dT*R_D[n]/2.0)*m_Op_Cyl->m_Cyl_Ext->vi_R0[pos[2]]);
+								double lw_plasma = lmat->GetMuePlasmaFreqWeighted(order, n, lcoord) * 2 * PI;
+								if ((lw_plasma > 0) && (m_Op->EC_L[n][index] > 0))
+								{
+									lb_pos_on = true;
+									out.curr_ADE_On = true;
+									lC_D[n] = 1 / (lw_plasma * lw_plasma * m_Op->EC_L[n][index]);
+								}
+								double lt_relax = lmat->GetMueRelaxTimeWeighted(order, n, lcoord);
+								if ((lt_relax > 0) && (lC_D[n] > 0))
+								{
+									lG_D[n] = lC_D[n] / lt_relax;
+								}
+								double lw_Lor_Pol = lmat->GetMueLorPoleFreqWeighted(order, n, lcoord) * 2 * PI;
+								if ((lw_Lor_Pol > 0) && (lC_D[n] > 0))
+								{
+									out.curr_Lor_ADE_On = true;
+									lL_L[n] = 1 / (lw_Lor_Pol * lw_Lor_Pol * lC_D[n]);
+								}
+							}
+						}
+
+						if (lb_pos_on) //this position has active drude material
+						{
+							for (unsigned int n = 0; n < 3; ++n)
+							{
+								out.v_pos[n].push_back(lpos[n]);
+								if (lL_D[n] > 0)
+								{
+									out.v_int[n].push_back((2.0 * lL_D[n] - dT * lR_D[n]) / (2.0 * lL_D[n] + dT * lR_D[n]));
+									if (m_CC_R0_included && n == 2 && lpos[0] == 0)
+										out.v_ext[n].push_back(dT / (lL_D[n] + dT * lR_D[n] / 2.0) * m_Op_Cyl->m_Cyl_Ext->vi_R0[lpos[2]]);
+									else
+										out.v_ext[n].push_back(dT / (lL_D[n] + dT * lR_D[n] / 2.0) * m_Op->GetVI(n, lpos[0], lpos[1], lpos[2]));
+								}
 								else
-									v_ext[n].push_back(dT/(L_D[n]+dT*R_D[n]/2.0)*m_Op->GetVI(n,pos[0],pos[1],pos[2]));
+								{
+									out.v_int[n].push_back(1);
+									out.v_ext[n].push_back(0);
+								}
+								if (lC_D[n] > 0)
+								{
+									out.i_int[n].push_back((2.0 * lC_D[n] - dT * lG_D[n]) / (2.0 * lC_D[n] + dT * lG_D[n]));
+									out.i_ext[n].push_back(dT / (lC_D[n] + dT * lG_D[n] / 2.0) * m_Op->GetIV(n, lpos[0], lpos[1], lpos[2]));
+								}
+								else
+								{
+									out.i_int[n].push_back(1);
+									out.i_ext[n].push_back(0);
+								}
+								if (lC_L[n] > 0)
+									out.v_Lor[n].push_back(dT / lC_L[n] / m_Op->GetVI(n, lpos[0], lpos[1], lpos[2]));
+								else
+									out.v_Lor[n].push_back(0);
+								if (lL_L[n] > 0)
+									out.i_Lor[n].push_back(dT / lL_L[n] / m_Op->GetIV(n, lpos[0], lpos[1], lpos[2]));
+								else
+									out.i_Lor[n].push_back(0);
 							}
-							else
-							{
-								v_int[n].push_back(1);
-								v_ext[n].push_back(0);
-							}
-							if (C_D[n]>0)
-							{
-								i_int[n].push_back((2.0*C_D[n]-dT*G_D[n])/(2.0*C_D[n]+dT*G_D[n]));
-								i_ext[n].push_back(dT/(C_D[n]+dT*G_D[n]/2.0)*m_Op->GetIV(n,pos[0],pos[1],pos[2]));
-							}
-							else
-							{
-								i_int[n].push_back(1);
-								i_ext[n].push_back(0);
-							}
-							if (C_L[n]>0)
-								v_Lor[n].push_back(dT/C_L[n]/m_Op->GetVI(n,pos[0],pos[1],pos[2]));
-							else
-								v_Lor[n].push_back(0);
-							if (L_L[n]>0)
-								i_Lor[n].push_back(dT/L_L[n]/m_Op->GetIV(n,pos[0],pos[1],pos[2]));
-							else
-								i_Lor[n].push_back(0);
 						}
 					}
 				}
+			}
+		};
+
+		if (nt == 1)
+		{
+			scanRange(0, 0, numLines[0]);
+		}
+		else
+		{
+			std::vector<std::thread> threads;
+			threads.reserve(nt - 1);
+			for (unsigned int t = 0; t + 1 < nt; ++t)
+			{
+				const unsigned int xLo = (unsigned int)((size_t)numLines[0] * t / nt);
+				const unsigned int xHi = (unsigned int)((size_t)numLines[0] * (t + 1) / nt);
+				threads.emplace_back(scanRange, t, xLo, xHi);
+			}
+			scanRange(nt - 1, (unsigned int)((size_t)numLines[0] * (nt - 1) / nt), numLines[0]);
+			for (size_t i = 0; i < threads.size(); ++i)
+				threads[i].join();
+		}
+
+		for (unsigned int t = 0; t < nt; ++t)
+		{
+			m_volt_ADE_On[order]     = m_volt_ADE_On[order]     || tOut[t].volt_ADE_On;
+			m_curr_ADE_On[order]     = m_curr_ADE_On[order]     || tOut[t].curr_ADE_On;
+			m_volt_Lor_ADE_On[order] = m_volt_Lor_ADE_On[order] || tOut[t].volt_Lor_ADE_On;
+			m_curr_Lor_ADE_On[order] = m_curr_Lor_ADE_On[order] || tOut[t].curr_Lor_ADE_On;
+			for (int n = 0; n < 3; ++n)
+			{
+				v_pos[n].insert(v_pos[n].end(), tOut[t].v_pos[n].begin(), tOut[t].v_pos[n].end());
+				v_int[n].insert(v_int[n].end(), tOut[t].v_int[n].begin(), tOut[t].v_int[n].end());
+				v_ext[n].insert(v_ext[n].end(), tOut[t].v_ext[n].begin(), tOut[t].v_ext[n].end());
+				i_int[n].insert(i_int[n].end(), tOut[t].i_int[n].begin(), tOut[t].i_int[n].end());
+				i_ext[n].insert(i_ext[n].end(), tOut[t].i_ext[n].begin(), tOut[t].i_ext[n].end());
+				v_Lor[n].insert(v_Lor[n].end(), tOut[t].v_Lor[n].begin(), tOut[t].v_Lor[n].end());
+				i_Lor[n].insert(i_Lor[n].end(), tOut[t].i_Lor[n].begin(), tOut[t].i_Lor[n].end());
 			}
 		}
 

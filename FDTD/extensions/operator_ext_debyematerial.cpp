@@ -23,6 +23,7 @@
 #include "tools/constants.h"
 #include "CSPropDebyeMaterial.h"
 
+#include <thread>
 #include <vector>
 
 using std::cerr;
@@ -128,97 +129,179 @@ bool Operator_Ext_DebyeMaterial::BuildExtension()
 
 	bool warn_once = true;
 
-	for (pos[0]=0; pos[0]<numLines[0]; ++pos[0])
+	unsigned int nt = m_Op->GetSetupThreads();
+	if (nt < 1) nt = 1;
+	if (nt > numLines[0]) nt = numLines[0];
+
+	struct DebyeThreadOut {
+		std::vector<unsigned int> v_pos[3];
+		std::vector<double> v_solve[3];
+		std::vector<std::vector<double> > v_relax[3], v_drive[3];
+		bool warned;
+		std::string warn_name;
+		double warn_tau;
+		DebyeThreadOut() : warned(false), warn_tau(0.0) {}
+	};
+	std::vector<DebyeThreadOut> tOut(nt);
+	for (unsigned int t = 0; t < nt; ++t)
 	{
-		for (pos[1]=0; pos[1]<numLines[1]; ++pos[1])
+		for (int n = 0; n < 3; ++n)
 		{
-			std::vector<CSPrimitives*> vPrims = m_Op->GetPrimitivesBoundBox(
-				pos[0], pos[1], -1,
-				(CSProperties::PropertyType)(CSProperties::MATERIAL | CSProperties::METAL)
-			);
+			tOut[t].v_relax[n].resize(m_PoleCount);
+			tOut[t].v_drive[n].resize(m_PoleCount);
+		}
+	}
 
-			for (pos[2]=0; pos[2]<numLines[2]; ++pos[2])
+	auto scanRange = [&](unsigned int tid, unsigned int xLo, unsigned int xHi) {
+		DebyeThreadOut& out = tOut[tid];
+		unsigned int lpos[3];
+		double lcoord[3];
+		std::vector<std::vector<double> > lrelax(3), ldrive(3);
+		for (int n = 0; n < 3; ++n)
+		{
+			lrelax[n].resize(m_PoleCount);
+			ldrive[n].resize(m_PoleCount);
+		}
+		double lS[3];
+
+		for (lpos[0] = xLo; lpos[0] < xHi; ++lpos[0])
+		{
+			for (lpos[1] = 0; lpos[1] < numLines[1]; ++lpos[1])
 			{
-				bool b_pos_on = false;
-
-				for (int n=0; n<3; ++n)
+				std::vector<CSPrimitives*> vPrims = m_Op->GetPrimitivesBoundBox(
+					lpos[0], lpos[1], -1,
+					(CSProperties::PropertyType)(CSProperties::MATERIAL | CSProperties::METAL)
+				);
+				bool hasDebye = false;
+				for (size_t p = 0; p < vPrims.size(); ++p)
 				{
-					S[n] = 0.0;
-					for (int o=0; o<m_PoleCount; ++o)
+					if (vPrims[p]->GetProperty() && vPrims[p]->GetProperty()->ToDebyeMaterial())
 					{
-						relax[n][o] = 0.0;
-						drive[n][o] = 0.0;
-					}
-
-					if (m_Op->GetYeeCoords(n,pos,coord,false)==false)
-						continue;
-					if (m_CC_R0_included && (n==2) && (pos[0]==0))
-						coord[1] = m_Op->GetDiscLine(1,0);
-
-					// the cell's own voltage update coefficient: it carries the cell
-					// losses and, at r==0 in cylindrical coords, the special case
-					double vi;
-					if (m_CC_R0_included && (n==2) && (pos[0]==0))
-						vi = m_Op_Cyl->m_Cyl_Ext->vi_R0[pos[2]];
-					else
-						vi = m_Op->GetVI(n,pos[0],pos[1],pos[2]);
-					if (vi==0)
-						continue;
-
-					CSProperties* prop = m_Op->GetGeometryCSX()->GetPropertyByCoordPriority(coord, vPrims, true);
-					if (prop==NULL)
-						continue;
-					CSPropDebyeMaterial* mat = prop->ToDebyeMaterial();
-					if (mat==NULL)
-						continue;
-
-					double A_l = m_Op->GetEdgeArea(n,pos)/m_Op->GetEdgeLength(n,pos);
-					int order = mat->GetDispersionOrder();
-					if (order>m_PoleCount)
-						order = m_PoleCount;
-
-					for (int o=0; o<order; ++o)
-					{
-						double d_eps   = mat->GetEpsDeltaWeighted(o,n,coord);
-						double t_relax = mat->GetEpsRelaxTimeWeighted(o,n,coord);
-						if ((d_eps<=0) || (t_relax<=0))
-							continue;
-						if (t_relax < DEBYE_MIN_TAU_PER_DT*dT)
-						{
-							if (warn_once)
-							{
-								warn_once = false;
-								cerr << "Operator_Ext_DebyeMaterial::BuildExtension(): Warning, "
-								     << "relaxation time (" << t_relax << "s) of material \""
-								     << mat->GetName() << "\" needs at least "
-								     << DEBYE_MIN_TAU_PER_DT << " timesteps (dT=" << dT
-								     << "s), skipping this pole..." << endl;
-							}
-							continue;
-						}
-						double C_L = EPS0 * d_eps * A_l;
-						relax[n][o] = (2.0*t_relax - dT)/(2.0*t_relax + dT);
-						// drive = r*c2, with r = C_L*vi/dT the branch to cell
-						// capacitance ratio and c2 = dT/(2 tau + dT)
-						drive[n][o] = C_L*vi/(2.0*t_relax + dT);
-						S[n] += drive[n][o];
-						b_pos_on = true;
+						hasDebye = true;
+						break;
 					}
 				}
-
-				if (b_pos_on==false)
+				if (!hasDebye)
 					continue;
 
-				for (int n=0; n<3; ++n)
+				for (lpos[2] = 0; lpos[2] < numLines[2]; ++lpos[2])
 				{
-					v_pos[n].push_back(pos[n]);
-					v_solve[n].push_back(1.0/(1.0 + S[n]));
-					for (int o=0; o<m_PoleCount; ++o)
+					bool b_pos_on = false;
+
+					for (int n = 0; n < 3; ++n)
 					{
-						v_relax[n][o].push_back(relax[n][o]);
-						v_drive[n][o].push_back(drive[n][o]);
+						lS[n] = 0.0;
+						for (int o = 0; o < m_PoleCount; ++o)
+						{
+							lrelax[n][o] = 0.0;
+							ldrive[n][o] = 0.0;
+						}
+
+						if (m_Op->GetYeeCoords(n, lpos, lcoord, false) == false)
+							continue;
+						if (m_CC_R0_included && (n == 2) && (lpos[0] == 0))
+							lcoord[1] = m_Op->GetDiscLine(1, 0);
+
+						double vi;
+						if (m_CC_R0_included && (n == 2) && (lpos[0] == 0))
+							vi = m_Op_Cyl->m_Cyl_Ext->vi_R0[lpos[2]];
+						else
+							vi = m_Op->GetVI(n, lpos[0], lpos[1], lpos[2]);
+						if (vi == 0)
+							continue;
+
+						CSProperties* prop = m_Op->GetGeometryCSX()->GetPropertyByCoordPriority(lcoord, vPrims, true);
+						if (prop == NULL)
+							continue;
+						CSPropDebyeMaterial* mat = prop->ToDebyeMaterial();
+						if (mat == NULL)
+							continue;
+
+						double A_l = m_Op->GetEdgeArea(n, lpos) / m_Op->GetEdgeLength(n, lpos);
+						int order = mat->GetDispersionOrder();
+						if (order > m_PoleCount)
+							order = m_PoleCount;
+
+						for (int o = 0; o < order; ++o)
+						{
+							double d_eps   = mat->GetEpsDeltaWeighted(o, n, lcoord);
+							double t_relax = mat->GetEpsRelaxTimeWeighted(o, n, lcoord);
+							if ((d_eps <= 0) || (t_relax <= 0))
+								continue;
+							if (t_relax < DEBYE_MIN_TAU_PER_DT * dT)
+							{
+								if (!out.warned)
+								{
+									out.warned = true;
+									out.warn_name = mat->GetName();
+									out.warn_tau = t_relax;
+								}
+								continue;
+							}
+							double C_L = EPS0 * d_eps * A_l;
+							lrelax[n][o] = (2.0 * t_relax - dT) / (2.0 * t_relax + dT);
+							ldrive[n][o] = C_L * vi / (2.0 * t_relax + dT);
+							lS[n] += ldrive[n][o];
+							b_pos_on = true;
+						}
+					}
+
+					if (b_pos_on == false)
+						continue;
+
+					for (int n = 0; n < 3; ++n)
+					{
+						out.v_pos[n].push_back(lpos[n]);
+						out.v_solve[n].push_back(1.0 / (1.0 + lS[n]));
+						for (int o = 0; o < m_PoleCount; ++o)
+						{
+							out.v_relax[n][o].push_back(lrelax[n][o]);
+							out.v_drive[n][o].push_back(ldrive[n][o]);
+						}
 					}
 				}
+			}
+		}
+	};
+
+	if (nt == 1)
+	{
+		scanRange(0, 0, numLines[0]);
+	}
+	else
+	{
+		std::vector<std::thread> threads;
+		threads.reserve(nt - 1);
+		for (unsigned int t = 0; t + 1 < nt; ++t)
+		{
+			const unsigned int xLo = (unsigned int)((size_t)numLines[0] * t / nt);
+			const unsigned int xHi = (unsigned int)((size_t)numLines[0] * (t + 1) / nt);
+			threads.emplace_back(scanRange, t, xLo, xHi);
+		}
+		scanRange(nt - 1, (unsigned int)((size_t)numLines[0] * (nt - 1) / nt), numLines[0]);
+		for (size_t i = 0; i < threads.size(); ++i)
+			threads[i].join();
+	}
+
+	for (unsigned int t = 0; t < nt; ++t)
+	{
+		if (warn_once && tOut[t].warned)
+		{
+			warn_once = false;
+			cerr << "Operator_Ext_DebyeMaterial::BuildExtension(): Warning, "
+			     << "relaxation time (" << tOut[t].warn_tau << "s) of material \""
+			     << tOut[t].warn_name << "\" needs at least "
+			     << DEBYE_MIN_TAU_PER_DT << " timesteps (dT=" << dT
+			     << "s), skipping this pole..." << endl;
+		}
+		for (int n = 0; n < 3; ++n)
+		{
+			v_pos[n].insert(v_pos[n].end(), tOut[t].v_pos[n].begin(), tOut[t].v_pos[n].end());
+			v_solve[n].insert(v_solve[n].end(), tOut[t].v_solve[n].begin(), tOut[t].v_solve[n].end());
+			for (int o = 0; o < m_PoleCount; ++o)
+			{
+				v_relax[n][o].insert(v_relax[n][o].end(), tOut[t].v_relax[n][o].begin(), tOut[t].v_relax[n][o].end());
+				v_drive[n][o].insert(v_drive[n][o].end(), tOut[t].v_drive[n][o].begin(), tOut[t].v_drive[n][o].end());
 			}
 		}
 	}
