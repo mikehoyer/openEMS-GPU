@@ -41,6 +41,7 @@ struct gpu_device_info
 	int multiprocessors;
 	size_t total_mem;		// bytes
 	size_t free_mem;		// bytes, at query time
+	size_t llc_bytes;		// effective last-level cache (L2 or Infinity Cache), bytes
 };
 
 // Floating-point semantics of the compiled device code, measured by kernels.

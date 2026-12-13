@@ -147,6 +147,26 @@ bool gpu_device_props(int dev, gpu_device_info* info)
 	info->pci_device = prop.pciDeviceID;
 	info->multiprocessors = prop.multiProcessorCount;
 	info->total_mem = prop.totalGlobalMem;
+	size_t llc = prop.l2CacheSize > 0 ? (size_t)prop.l2CacheSize : 0;
+#ifdef OPENEMS_GPU_HIP
+	// RDNA2/3/4 Infinity Cache (MALL/L3) is not included in prop.l2CacheSize,
+	// which reports only the smaller L2. Estimate it from arch + CU/WGP count.
+	if (llc < ((size_t)32 << 20))
+	{
+		if (!strncmp(info->arch, "gfx1100", 7))
+			llc = (info->multiprocessors >= 48) ? ((size_t)96 << 20)
+				  : (info->multiprocessors >= 40) ? ((size_t)80 << 20) : ((size_t)64 << 20);
+		else if (!strncmp(info->arch, "gfx1101", 7) || !strncmp(info->arch, "gfx1201", 7))
+			llc = (size_t)64 << 20;
+		else if (!strncmp(info->arch, "gfx1102", 7) || !strncmp(info->arch, "gfx1200", 7))
+			llc = (size_t)32 << 20;
+		else if (!strncmp(info->arch, "gfx1030", 7))
+			llc = (size_t)128 << 20;
+		else if (!strncmp(info->arch, "gfx1031", 7))
+			llc = (size_t)96 << 20;
+	}
+#endif
+	info->llc_bytes = llc;
 	return true;
 }
 

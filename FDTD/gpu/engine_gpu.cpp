@@ -750,9 +750,12 @@ bool Engine_GPU::SetupDevice(std::string& err)
 
 			bool dirty_upml = false;
 			const size_t upml_need_split = upml_need;
-			const size_t min_cells_auto = slabs.empty() ? (size_t)500000 : (size_t)3000000;
+			const size_t llc_bytes = info.llc_bytes > 0 ? info.llc_bytes : ((size_t)32 << 20);
+			const size_t split_ws = 2 * array_bytes + coeff_bytes
+									+ (upml_need_split == std::numeric_limits<size_t>::max() ? 0 : upml_need_split);
+			const bool size_auto_ok = slabs.empty() ? (cells >= (size_t)500000) : (split_ws > llc_bytes);
 			const bool count_ok = keys.size() <= std::numeric_limits<unsigned int>::max();
-			const bool auto_ok = count_ok && cells >= min_cells_auto
+			const bool auto_ok = count_ok && size_auto_ok
 								 && (!compress || (m_coeff.rows[0] <= 524288u && m_coeff.rows[1] <= 524288u))
 								 && (keys.size() <= cells / 10);
 			if ((m_fused_mode == FUSED_ON || m_fused_mode == FUSED_ONE) ? count_ok : auto_ok)
@@ -977,10 +980,11 @@ bool Engine_GPU::SetupDevice(std::string& err)
 							}
 						}
 					}
-					// Below ~4M cells, 1-step fused E+H has higher launch/buffer
-					// overhead than cache-resident split stepping; only keep fused
-					// in auto mode there if 2-step temporal blocking activated.
-					if (m_fused_mode == FUSED_AUTO && !m_fused2 && cells < (size_t)4000000)
+					// When the split working set is near or inside the device's
+					// last-level cache, 1-step fused E+H has higher launch/buffer
+					// overhead than split stepping; only keep fused in auto mode
+					// there if 2-step temporal blocking activated.
+					if (m_fused_mode == FUSED_AUTO && !m_fused2 && split_ws <= llc_bytes + llc_bytes / 3)
 					{
 						m_fused = false;
 						m_dirty_in_upml = false;
