@@ -749,8 +749,10 @@ bool Engine_GPU::SetupDevice(std::string& err)
 			keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
 
 			bool dirty_upml = false;
+			const size_t upml_need_split = upml_need;
+			const size_t min_cells_auto = slabs.empty() ? (size_t)500000 : (size_t)3000000;
 			const bool count_ok = keys.size() <= std::numeric_limits<unsigned int>::max();
-			const bool auto_ok = count_ok
+			const bool auto_ok = count_ok && cells >= min_cells_auto
 								 && (!compress || (m_coeff.rows[0] <= 524288u && m_coeff.rows[1] <= 524288u))
 								 && (keys.size() <= cells / 10);
 			if ((m_fused_mode == FUSED_ON || m_fused_mode == FUSED_ONE) ? count_ok : auto_ok)
@@ -974,6 +976,18 @@ bool Engine_GPU::SetupDevice(std::string& err)
 								}
 							}
 						}
+					}
+					// Below ~4M cells, 1-step fused E+H has higher launch/buffer
+					// overhead than cache-resident split stepping; only keep fused
+					// in auto mode there if 2-step temporal blocking activated.
+					if (m_fused_mode == FUSED_AUTO && !m_fused2 && cells < (size_t)4000000)
+					{
+						m_fused = false;
+						m_dirty_in_upml = false;
+						upml_need = upml_need_split;
+						m_dirty_ci.clear();
+						m_dirty_cj.clear();
+						m_dirty_ck.clear();
 					}
 				}
 				else if (m_fused_mode == FUSED_ON || m_fused_mode == FUSED_ONE)
