@@ -211,6 +211,13 @@ Engine_GPU::Engine_GPU(const Operator_GPU* op) : Engine(op)
 	d_curr = NULL;
 	d_volt_alt = NULL;
 	d_curr_alt = NULL;
+	m_volt_buf0 = NULL;
+	m_curr_buf0 = NULL;
+	m_d_ts = NULL;
+	m_graph_mode = GRAPH_AUTO;
+	m_graph_block = 0;
+	m_graph_capturing = false;
+	m_graph_ts_offset = 0;
 	for (int k = 0; k < 4; ++k)
 		d_coeff[k] = NULL;
 	for (int h = 0; h < 2; ++h)
@@ -288,11 +295,24 @@ void Engine_GPU::Reset()
 	Engine::Reset();
 }
 
+void Engine_GPU::DestroyGraphs()
+{
+	for (size_t i = 0; i < m_graphs.size(); ++i)
+		gpu_graph_exec_destroy(m_graphs[i].exec);
+	m_graphs.clear();
+}
+
 void Engine_GPU::FreeDevice()
 {
 	if (m_device < 0)
 		return;
 	gpu_set_device(m_device);
+	DestroyGraphs();
+	gpu_free(m_d_ts);
+	m_d_ts = NULL;
+	m_graph_block = 0;
+	m_graph_capturing = false;
+	m_graph_ts_offset = 0;
 	for (size_t n = 0; n < m_Eng_exts.size(); ++n)
 	{
 		Engine_GPU_Extension* ext = dynamic_cast<Engine_GPU_Extension*>(m_Eng_exts[n]);
@@ -327,6 +347,7 @@ void Engine_GPU::FreeDevice()
 	gpu_free(d_volt_alt);
 	gpu_free(d_curr_alt);
 	d_volt = d_curr = d_volt_alt = d_curr_alt = NULL;
+	m_volt_buf0 = m_curr_buf0 = NULL;
 	m_fused = false;
 	m_fused2 = false;
 	m_dirty_in_upml = false;
@@ -475,6 +496,19 @@ bool Engine_GPU::ReadEnvironment(std::string& err)
 	else if (fused && *fused && std::string(fused) != "auto")
 	{
 		err = std::string("OPENEMS_GPU_FUSED=") + fused + ": expected 'auto' (the default), 'on', '1' or 'off'";
+		return false;
+	}
+
+	// OPENEMS_GPU_GRAPH: HIP/CUDA graph capture for the FDTD time loop.
+	const char* graph = getenv("OPENEMS_GPU_GRAPH");
+	m_graph_mode = GRAPH_AUTO;
+	if (graph && std::string(graph) == "on")
+		m_graph_mode = GRAPH_ON;
+	else if (graph && std::string(graph) == "off")
+		m_graph_mode = GRAPH_OFF;
+	else if (graph && *graph && std::string(graph) != "auto")
+	{
+		err = std::string("OPENEMS_GPU_GRAPH=") + graph + ": expected 'auto' (the default), 'on' or 'off'";
 		return false;
 	}
 
@@ -1031,7 +1065,8 @@ bool Engine_GPU::SetupDevice(std::string& err)
 	}
 	m_stream_valid = true;
 
-	bool ok = gpu_malloc((void**)&d_volt, array_bytes) && gpu_malloc((void**)&d_curr, array_bytes);
+	bool ok = gpu_malloc((void**)&d_volt, array_bytes) && gpu_malloc((void**)&d_curr, array_bytes)
+			  && gpu_malloc((void**)&m_d_ts, sizeof(unsigned int));
 	if (ok && m_fused)
 		ok = gpu_malloc((void**)&d_volt_alt, array_bytes) && gpu_malloc((void**)&d_curr_alt, array_bytes);
 	if (compress)
@@ -1046,7 +1081,17 @@ bool Engine_GPU::SetupDevice(std::string& err)
 		err = "allocating " + gib(need) + " of device memory failed: " + gpu_status_message();
 		return false;
 	}
-	m_device_bytes = field_copies * array_bytes + coeff_bytes;
+	m_volt_buf0 = d_volt;
+	m_curr_buf0 = d_curr;
+	// On CUDA, graphs eliminate ~5-8 us host launch latency per kernel. On HIP
+	// (ROCm AQL user-mode queues), direct launches are already hidden behind
+	// GPU execution and hipGraphLaunch adds per-node barrier overhead (~3-8%
+	// slower on gfx1100), so auto enables graphs on CUDA and keeps them opt-in
+	// (OPENEMS_GPU_GRAPH=on) on HIP.
+	const bool graph_on = (m_graph_mode == GRAPH_ON)
+						  || (m_graph_mode == GRAPH_AUTO && strcmp(gpu_backend_name(), "CUDA") == 0);
+	m_graph_block = graph_on ? ComputeGraphBlock() : 0;
+	m_device_bytes = field_copies * array_bytes + coeff_bytes + sizeof(unsigned int);
 	return true;
 }
 
@@ -1245,8 +1290,326 @@ bool Engine_GPU::UploadExtensions(std::string& err)
 				cout << ", double-buffered UPML curr flux";
 			cout << ")" << endl;
 		}
+		if (m_graph_block > 0)
+			cout << "GPU engine: graph capture active (base period " << m_graph_block << " steps)" << endl;
 	}
 	return true;
+}
+
+unsigned int Engine_GPU::ComputeGraphBlock() const
+{
+	unsigned int period = m_fused2 ? 4u : (m_fused ? 2u : 1u);
+	for (size_t i = 0; i < m_Eng_exts.size(); ++i)
+	{
+		if (const Engine_GPU_Extension* ext = dynamic_cast<const Engine_GPU_Extension*>(m_Eng_exts[i]))
+		{
+			unsigned int ep = ext->GraphPeriod();
+			if (ep > 1)
+			{
+				unsigned int a = period, b = ep;
+				while (b)
+				{
+					unsigned int t = a % b;
+					a = b;
+					b = t;
+				}
+				period = (period / a) * ep;
+			}
+		}
+	}
+	return period;
+}
+
+unsigned long long Engine_GPU::CurrentGraphKey() const
+{
+	unsigned long long h = 14695981039346656037ULL;
+	auto mix = [&](unsigned int v) {
+		h ^= (unsigned long long)v;
+		h *= 1099511628211ULL;
+	};
+	mix(d_volt == m_volt_buf0 ? 0u : 1u);
+	mix(d_curr == m_curr_buf0 ? 0u : 1u);
+	mix((unsigned int)m_upml_vp);
+	mix((unsigned int)m_upml_cp);
+	for (size_t i = 0; i < m_Eng_exts.size(); ++i)
+		if (const Engine_GPU_Extension* ext = dynamic_cast<const Engine_GPU_Extension*>(m_Eng_exts[i]))
+			mix(ext->GraphState());
+	return h;
+}
+
+unsigned int Engine_GPU::NextGraphBarrier(unsigned int cur_ts) const
+{
+	unsigned int barrier = ~0u;
+	if (m_fault_ts >= (long long)cur_ts && (unsigned long long)m_fault_ts < (unsigned long long)barrier)
+		barrier = (unsigned int)m_fault_ts;
+	for (size_t i = 0; i < m_Eng_exts.size(); ++i)
+	{
+		if (const Engine_GPU_Extension* ext = dynamic_cast<const Engine_GPU_Extension*>(m_Eng_exts[i]))
+		{
+			const unsigned int b = ext->NextGraphBarrier(cur_ts);
+			if (b < barrier)
+				barrier = b;
+		}
+	}
+	return barrier;
+}
+
+bool Engine_GPU::StepFused2(bool capturing)
+{
+	const unsigned int ts = numTS;
+	if (m_has_ext2)
+	{
+		DoPreVoltageUpdates();
+		if (!m_failed)
+			DoPreCurrentUpdates();
+	}
+	if (!m_failed)
+	{
+		if (!gpu_core_step_fused2(m_grid, d_volt, d_volt_alt, d_curr, d_curr_alt, m_coeff, m_stream, m_upml, m_upml_vp,
+								  m_upml_cp))
+			Fail(std::string("fused2 core step: ") + gpu_status_message());
+	}
+	if (!m_failed && m_has_ext2)
+	{
+		if (m_vneed1 && !gpu_core_patch_volt(m_grid, m_vneed1, d_volt, d_volt, d_curr, m_coeff, m_stream))
+			Fail(std::string("fused2 V1 patch: ") + gpu_status_message());
+		if (!m_failed)
+		{
+			DoPostVoltageUpdates();
+			Apply2Voltages();
+		}
+		if (!m_failed && m_hneed1
+			&& !gpu_core_patch_curr(m_grid, m_hneed1, d_curr, d_curr, d_volt, m_coeff, m_stream, NULL, 0))
+			Fail(std::string("fused2 H1 patch: ") + gpu_status_message());
+		if (!m_failed)
+		{
+			DoPostCurrentUpdates();
+			Apply2Current();
+		}
+		if (!m_failed)
+		{
+			if (capturing)
+				++m_graph_ts_offset;
+			else
+				++numTS;
+			DoPreVoltageUpdates();
+			if (!m_failed)
+				DoPreCurrentUpdates();
+		}
+		if (!m_failed && m_v2 && !gpu_core_patch_volt(m_grid, m_v2, d_volt, d_volt_alt, d_curr, m_coeff, m_stream))
+			Fail(std::string("fused2 V2 patch: ") + gpu_status_message());
+		if (!m_failed)
+		{
+			std::swap(d_volt, d_volt_alt);
+			DoPostVoltageUpdates();
+			Apply2Voltages();
+		}
+		if (!m_failed && m_h2 && !gpu_core_patch_curr(m_grid, m_h2, d_curr, d_curr_alt, d_volt, m_coeff, m_stream, NULL, 0))
+			Fail(std::string("fused2 H2 patch: ") + gpu_status_message());
+		if (!m_failed)
+		{
+			std::swap(d_curr, d_curr_alt);
+			DoPostCurrentUpdates();
+			Apply2Current();
+		}
+		if (!m_failed)
+		{
+			if (m_upml)
+			{
+				m_upml_vp ^= 1;
+				m_upml_cp ^= 1;
+			}
+			if (capturing)
+				++m_graph_ts_offset;
+			else
+				++numTS;
+			return true;
+		}
+		if (!capturing)
+			numTS = ts;
+		return false;
+	}
+	if (!m_failed)
+	{
+		std::swap(d_volt, d_volt_alt);
+		std::swap(d_curr, d_curr_alt);
+		if (m_upml)
+		{
+			m_upml_vp ^= 1;
+			m_upml_cp ^= 1;
+		}
+		if (capturing)
+			m_graph_ts_offset += 2;
+		else
+			numTS += 2;
+		return true;
+	}
+	if (!capturing)
+		numTS = ts;
+	return false;
+}
+
+bool Engine_GPU::StepFused1(bool capturing)
+{
+	const bool upml_db_curr = m_dirty_in_upml || m_fused2;
+	const unsigned int ts = numTS;
+	DoPreVoltageUpdates();
+	if (!m_failed)
+		DoPreCurrentUpdates();
+	if (!capturing && !m_failed && (long long)numTS == m_fault_ts)
+	{
+		gpu_inject_fault(m_stream);
+		Fail(std::string("injected device error (OPENEMS_GPU_FAULT) at timestep ") + std::to_string(numTS) + ": "
+			 + gpu_status_message());
+	}
+	if (!m_failed)
+	{
+		if (!gpu_core_step_fused(m_grid, d_volt, d_volt_alt, d_curr, d_curr_alt, m_coeff, m_stream, m_upml, m_upml_vp,
+								 m_upml_cp))
+			Fail(std::string("fused core step: ") + gpu_status_message());
+		else
+		{
+			std::swap(d_volt, d_volt_alt);
+			if (m_upml)
+				m_upml_vp ^= 1;
+		}
+	}
+	if (!m_failed)
+	{
+		DoPostVoltageUpdates();
+		Apply2Voltages();
+	}
+	if (!m_failed)
+	{
+		if (m_dirty_curr
+			&& !gpu_core_patch_curr(m_grid, m_dirty_curr, d_curr, d_curr_alt, d_volt, m_coeff, m_stream,
+									m_dirty_in_upml ? m_upml : NULL, m_upml_cp))
+			Fail(std::string("current patch-up: ") + gpu_status_message());
+		else
+		{
+			std::swap(d_curr, d_curr_alt);
+			if (m_upml && upml_db_curr)
+				m_upml_cp ^= 1;
+		}
+	}
+	if (!m_failed)
+	{
+		DoPostCurrentUpdates();
+		Apply2Current();
+	}
+	if (m_failed)
+	{
+		if (!capturing)
+			numTS = ts;
+		return false;
+	}
+	if (capturing)
+		++m_graph_ts_offset;
+	else
+		++numTS;
+	return true;
+}
+
+bool Engine_GPU::StepSplit(bool capturing)
+{
+	if (capturing)
+	{
+		DoPreVoltageUpdates();
+		if (!m_failed)
+			UpdateVoltages(0, numLines[0]);
+		if (!m_failed)
+		{
+			DoPostVoltageUpdates();
+			Apply2Voltages();
+		}
+		if (!m_failed)
+			DoPreCurrentUpdates();
+		if (!m_failed)
+			UpdateCurrents(0, numLines[0] - 1);
+		if (!m_failed)
+		{
+			DoPostCurrentUpdates();
+			Apply2Current();
+		}
+		if (m_failed)
+			return false;
+		++m_graph_ts_offset;
+		return true;
+	}
+	const unsigned int ts = numTS;
+	Engine::IterateTS(1);
+	if (m_failed)
+	{
+		numTS = ts;
+		return false;
+	}
+	return true;
+}
+
+gpu_graph_exec_t Engine_GPU::GetOrCaptureGraph(unsigned long long key, unsigned int block_steps)
+{
+	for (size_t i = 0; i < m_graphs.size(); ++i)
+		if (m_graphs[i].key == key && m_graphs[i].steps == block_steps)
+			return m_graphs[i].exec;
+
+	if (!gpu_stream_begin_capture(m_stream))
+	{
+		Fail(std::string("begin graph capture: ") + gpu_status_message());
+		return NULL;
+	}
+	m_graph_capturing = true;
+	m_graph_ts_offset = 0;
+	for (unsigned int s = 0; s < block_steps && !m_failed;)
+	{
+		if (m_fused2)
+		{
+			StepFused2(true);
+			s += 2;
+		}
+		else if (m_fused)
+		{
+			StepFused1(true);
+			++s;
+		}
+		else
+		{
+			StepSplit(true);
+			++s;
+		}
+	}
+	if (!m_failed && !gpu_ts_add(m_d_ts, block_steps, m_stream))
+		Fail(std::string("graph timestep increment: ") + gpu_status_message());
+	m_graph_capturing = false;
+	m_graph_ts_offset = 0;
+
+	gpu_graph_t g = NULL;
+	if (!gpu_stream_end_capture(m_stream, &g))
+	{
+		Fail(std::string("end graph capture: ") + gpu_status_message());
+		return NULL;
+	}
+	if (m_failed)
+	{
+		gpu_graph_destroy(g);
+		return NULL;
+	}
+	gpu_graph_exec_t exec = NULL;
+	if (!gpu_graph_instantiate(&exec, g))
+	{
+		gpu_graph_destroy(g);
+		Fail(std::string("instantiate graph: ") + gpu_status_message());
+		return NULL;
+	}
+	gpu_graph_destroy(g);
+
+	if (m_graphs.size() >= 12)
+	{
+		gpu_graph_exec_destroy(m_graphs.front().exec);
+		m_graphs.erase(m_graphs.begin());
+	}
+	GraphEntry entry = {key, block_steps, exec};
+	m_graphs.push_back(entry);
+	return exec;
 }
 
 bool Engine_GPU::IterateTS(unsigned int iterTS)
@@ -1264,166 +1627,61 @@ bool Engine_GPU::IterateTS(unsigned int iterTS)
 	if (!m_failed && !UpdateFootprint())
 		Fail(std::string("uploading the mirror footprint failed: ") + gpu_status_message());
 
-	if (m_fused)
+	for (unsigned int n = 0; n < iterTS && !m_failed;)
 	{
-		const bool upml_db_curr = m_dirty_in_upml || m_fused2;
-		for (unsigned int n = 0; n < iterTS && !m_failed;)
+		const unsigned int rem = iterTS - n;
+		if (m_graph_mode != GRAPH_OFF && m_graph_block > 0 && rem >= std::max(2u, m_graph_block))
 		{
-			unsigned int ts = numTS;
-			if (m_fused2 && (iterTS - n >= 2) && (long long)numTS != m_fault_ts && (long long)(numTS + 1) != m_fault_ts
-				&& !IsSteadyStateEval(numTS) && !IsSteadyStateEval(numTS + 1))
+			const unsigned int barrier = NextGraphBarrier(numTS);
+			const unsigned int safe = (barrier > numTS) ? (barrier - numTS) : 0u;
+			const unsigned int avail = std::min(rem, safe);
+			if (avail >= std::max(2u, m_graph_block))
 			{
-				// 2-step temporally blocked fused E+H pair (ts, ts+1) with exact
-				// causal light-cone replay for extensions.
-				if (m_has_ext2)
+				const unsigned int max_block = std::max(24u, m_graph_block);
+				const unsigned int block_steps = (std::min(avail, max_block) / m_graph_block) * m_graph_block;
+				const unsigned int blocks = avail / block_steps;
+				if (blocks > 0 && block_steps >= 2u)
 				{
-					DoPreVoltageUpdates();
-					if (!m_failed)
-						DoPreCurrentUpdates();
-				}
-				if (!m_failed)
-				{
-					if (!gpu_core_step_fused2(m_grid, d_volt, d_volt_alt, d_curr, d_curr_alt, m_coeff, m_stream,
-											  m_upml, m_upml_vp, m_upml_cp))
-						Fail(std::string("fused2 core step: ") + gpu_status_message());
-				}
-				if (!m_failed && m_has_ext2)
-				{
-					// Replay step ts in-place on d_volt[V_need_1] and d_curr[H_need_1]
-					if (m_vneed1 && !gpu_core_patch_volt(m_grid, m_vneed1, d_volt, d_volt, d_curr, m_coeff, m_stream))
-						Fail(std::string("fused2 V1 patch: ") + gpu_status_message());
-					if (!m_failed)
+					const unsigned long long key = CurrentGraphKey();
+					gpu_graph_exec_t exec = GetOrCaptureGraph(key, block_steps);
+					if (exec && !m_failed)
 					{
-						DoPostVoltageUpdates();
-						Apply2Voltages();
-					}
-					if (!m_failed && m_hneed1
-						&& !gpu_core_patch_curr(m_grid, m_hneed1, d_curr, d_curr, d_volt, m_coeff, m_stream, NULL, 0))
-						Fail(std::string("fused2 H1 patch: ") + gpu_status_message());
-					if (!m_failed)
-					{
-						DoPostCurrentUpdates();
-						Apply2Current();
-					}
-					// Replay step ts+1 onto d_volt_alt[V_2] and d_curr_alt[H_2]
-					if (!m_failed)
-					{
-						++numTS;
-						DoPreVoltageUpdates();
+						if (!gpu_ts_set(m_d_ts, numTS, m_stream))
+							Fail(std::string("setting device timestep: ") + gpu_status_message());
+						for (unsigned int b = 0; b < blocks && !m_failed; ++b)
+							if (!gpu_graph_launch(exec, m_stream))
+								Fail(std::string("launching captured graph: ") + gpu_status_message());
 						if (!m_failed)
-							DoPreCurrentUpdates();
-					}
-					if (!m_failed && m_v2
-						&& !gpu_core_patch_volt(m_grid, m_v2, d_volt, d_volt_alt, d_curr, m_coeff, m_stream))
-						Fail(std::string("fused2 V2 patch: ") + gpu_status_message());
-					if (!m_failed)
-					{
-						std::swap(d_volt, d_volt_alt);
-						DoPostVoltageUpdates();
-						Apply2Voltages();
-					}
-					if (!m_failed && m_h2
-						&& !gpu_core_patch_curr(m_grid, m_h2, d_curr, d_curr_alt, d_volt, m_coeff, m_stream, NULL, 0))
-						Fail(std::string("fused2 H2 patch: ") + gpu_status_message());
-					if (!m_failed)
-					{
-						std::swap(d_curr, d_curr_alt);
-						DoPostCurrentUpdates();
-						Apply2Current();
-					}
-					if (!m_failed)
-					{
-						if (m_upml)
 						{
-							m_upml_vp ^= 1;
-							m_upml_cp ^= 1;
+							const unsigned int adv = blocks * block_steps;
+							numTS += adv;
+							n += adv;
 						}
-						++numTS;
-						n += 2;
 					}
-					else
-						numTS = ts;
+					continue;
 				}
-				else if (!m_failed)
-				{
-					std::swap(d_volt, d_volt_alt);
-					std::swap(d_curr, d_curr_alt);
-					if (m_upml)
-					{
-						m_upml_vp ^= 1;
-						m_upml_cp ^= 1;
-					}
-					numTS += 2;
-					n += 2;
-				}
-				else
-					numTS = ts;
-				continue;
-			}
-
-			DoPreVoltageUpdates();
-			if (!m_failed)
-				DoPreCurrentUpdates();
-			if (!m_failed && (long long)numTS == m_fault_ts)
-			{
-				gpu_inject_fault(m_stream);
-				Fail(std::string("injected device error (OPENEMS_GPU_FAULT) at timestep ") + std::to_string(numTS)
-					 + ": " + gpu_status_message());
-			}
-			if (!m_failed)
-			{
-				if (!gpu_core_step_fused(m_grid, d_volt, d_volt_alt, d_curr, d_curr_alt, m_coeff, m_stream, m_upml,
-										 m_upml_vp, m_upml_cp))
-					Fail(std::string("fused core step: ") + gpu_status_message());
-				else
-				{
-					std::swap(d_volt, d_volt_alt);
-					if (m_upml)
-						m_upml_vp ^= 1;
-				}
-			}
-			if (!m_failed)
-			{
-				DoPostVoltageUpdates();
-				Apply2Voltages();
-			}
-			if (!m_failed)
-			{
-				if (m_dirty_curr && !gpu_core_patch_curr(m_grid, m_dirty_curr, d_curr, d_curr_alt, d_volt, m_coeff,
-														 m_stream, m_dirty_in_upml ? m_upml : NULL, m_upml_cp))
-					Fail(std::string("current patch-up: ") + gpu_status_message());
-				else
-				{
-					std::swap(d_curr, d_curr_alt);
-					if (m_upml && upml_db_curr)
-						m_upml_cp ^= 1;
-				}
-			}
-			if (!m_failed)
-			{
-				DoPostCurrentUpdates();
-				Apply2Current();
-			}
-			if (m_failed)
-				numTS = ts;
-			else
-			{
-				++numTS;
-				++n;
 			}
 		}
-		return ChunkEnd();
-	}
 
-	// Engine::IterateTS runs the extension hooks and the overridden core
-	// updates in the CPU engines' order and counts numTS on the host. A step
-	// that failed while launching does not count.
-	for (unsigned int n = 0; n < iterTS && !m_failed; ++n)
-	{
-		unsigned int ts = numTS;
-		Engine::IterateTS(1);
-		if (m_failed)
-			numTS = ts;
+		if (m_fused)
+		{
+			if (m_fused2 && (rem >= 2) && (long long)numTS != m_fault_ts && (long long)(numTS + 1) != m_fault_ts
+				&& !IsSteadyStateEval(numTS) && !IsSteadyStateEval(numTS + 1))
+			{
+				if (StepFused2(false))
+					n += 2;
+			}
+			else
+			{
+				if (StepFused1(false))
+					++n;
+			}
+		}
+		else
+		{
+			if (StepSplit(false))
+				++n;
+		}
 	}
 	return ChunkEnd();
 }

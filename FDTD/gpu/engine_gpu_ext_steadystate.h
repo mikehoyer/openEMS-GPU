@@ -50,6 +50,17 @@ public:
 
 	virtual void Apply2Voltages();
 
+	virtual unsigned int NextGraphBarrier(unsigned int cur_ts) const
+	{
+		const unsigned int p = GetPeriodTS();
+		if (p == 0)
+			return ~0u;
+		if (cur_ts < 2 * p)
+			return 2 * p;
+		const unsigned int rem = cur_ts % p;
+		return rem == 0 ? cur_ts : (cur_ts + (p - rem));
+	}
+
 	unsigned int GetPeriodTS() const {return m_Op_SS ? m_Op_SS->m_TS_period : 0;}
 
 protected:

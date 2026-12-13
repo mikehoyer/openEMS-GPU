@@ -51,6 +51,11 @@ public:
 	virtual void DoPreVoltageUpdates();
 	virtual void DoPostVoltageUpdates();
 	virtual void Apply2Voltages();
+	virtual unsigned int GraphState() const {return IsActive() ? 1u : 0u;}
+	virtual unsigned int NextGraphBarrier(unsigned int cur_ts) const
+	{
+		return cur_ts < m_start_TS ? m_start_TS : ~0u;
+	}
 
 	//! The first timestep at which the face acts (0: from the start).
 	unsigned int GetStartTS() const {return m_start_TS;}

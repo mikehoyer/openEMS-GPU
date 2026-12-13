@@ -148,7 +148,7 @@ bool gpu_device_props(int dev, gpu_device_info* info)
 	info->multiprocessors = prop.multiProcessorCount;
 	info->total_mem = prop.totalGlobalMem;
 	size_t llc = prop.l2CacheSize > 0 ? (size_t)prop.l2CacheSize : 0;
-#ifdef OPENEMS_GPU_HIP
+#if defined(__HIPCC__)
 	// RDNA2/3/4 Infinity Cache (MALL/L3) is not included in prop.l2CacheSize,
 	// which reports only the smaller L2. Estimate it from arch + CU/WGP count.
 	if (llc < ((size_t)32 << 20))
@@ -296,6 +296,70 @@ bool gpu_event_elapsed_ms(gpu_event_t start, gpu_event_t stop, float* ms)
 bool gpu_event_sync(gpu_event_t ev)
 {
 	return GPU_CHECK(gpuEventSynchronize(reinterpret_cast<gpuEvent_t>(ev)));
+}
+
+bool gpu_stream_begin_capture(gpu_stream_t stream)
+{
+	return GPU_CHECK(gpuStreamBeginCapture(to_stream(stream), gpuStreamCaptureModeThreadLocal));
+}
+
+bool gpu_stream_end_capture(gpu_stream_t stream, gpu_graph_t* graph)
+{
+	gpuGraph_t g = 0;
+	bool ok = GPU_CHECK(gpuStreamEndCapture(to_stream(stream), &g));
+	*graph = reinterpret_cast<gpu_graph_t>(g);
+	return ok;
+}
+
+bool gpu_graph_instantiate(gpu_graph_exec_t* exec, gpu_graph_t graph)
+{
+	gpuGraphExec_t e = 0;
+	bool ok = GPU_CHECK(gpuGraphInstantiate(&e, reinterpret_cast<gpuGraph_t>(graph)));
+	*exec = reinterpret_cast<gpu_graph_exec_t>(e);
+	return ok;
+}
+
+bool gpu_graph_launch(gpu_graph_exec_t exec, gpu_stream_t stream)
+{
+	return GPU_CHECK(gpuGraphLaunch(reinterpret_cast<gpuGraphExec_t>(exec), to_stream(stream)));
+}
+
+bool gpu_graph_destroy(gpu_graph_t graph)
+{
+	return graph == 0 || GPU_CHECK(gpuGraphDestroy(reinterpret_cast<gpuGraph_t>(graph)));
+}
+
+bool gpu_graph_exec_destroy(gpu_graph_exec_t exec)
+{
+	return exec == 0 || GPU_CHECK(gpuGraphExecDestroy(reinterpret_cast<gpuGraphExec_t>(exec)));
+}
+
+__global__ void k_ts_set(unsigned int* d_ts, unsigned int val)
+{
+	if (blockIdx.x == 0 && threadIdx.x == 0)
+		*d_ts = val;
+}
+
+__global__ void k_ts_add(unsigned int* d_ts, unsigned int delta)
+{
+	if (blockIdx.x == 0 && threadIdx.x == 0)
+		*d_ts += delta;
+}
+
+bool gpu_ts_set(unsigned int* d_ts, unsigned int val, gpu_stream_t stream)
+{
+	if (!d_ts)
+		return GPU_CHECK(gpuErrorInvalidValue);
+	k_ts_set<<<1, 1, 0, to_stream(stream)>>>(d_ts, val);
+	return GPU_CHECK_LAUNCH();
+}
+
+bool gpu_ts_add(unsigned int* d_ts, unsigned int delta, gpu_stream_t stream)
+{
+	if (!d_ts)
+		return GPU_CHECK(gpuErrorInvalidValue);
+	k_ts_add<<<1, 1, 0, to_stream(stream)>>>(d_ts, delta);
+	return GPU_CHECK_LAUNCH();
 }
 
 // a*b+c exactly as the kernels write such expressions. With contraction on,

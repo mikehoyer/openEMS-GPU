@@ -105,6 +105,13 @@ void Engine_GPU_Ext_SteadyState::Apply2Voltages()
 	const unsigned int p = m_Op_SS->m_TS_period;
 	if (p == 0)
 		return;
+	if (m_Eng_GPU->GraphCapturing())
+	{
+		if (!gpu_ss_record_devts(m_ss, m_Eng_GPU->GetDeviceVolt(), m_Eng_GPU->GetDeviceTS(),
+								 m_Eng_GPU->GetGraphTSOffset(), m_Eng_GPU->GetStream()))
+			m_Eng_GPU->Fail(std::string("steady-state probe record: ") + gpu_status_message());
+		return;
+	}
 	const unsigned int TS = m_Eng->GetNumberOfTimesteps();
 	const unsigned int rel_pos = TS % (2 * p);
 	if (!gpu_ss_record(m_ss, m_Eng_GPU->GetDeviceVolt(), rel_pos, m_Eng_GPU->GetStream()))

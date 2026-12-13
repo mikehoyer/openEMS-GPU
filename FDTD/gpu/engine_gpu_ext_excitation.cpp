@@ -159,6 +159,16 @@ void Engine_GPU_Ext_Excitation::Apply2Voltages()
 {
 	if (gpu_exc_targets(m_volt) == 0 || m_Eng_GPU->Failed())
 		return;
+	if (m_Eng_GPU->GraphCapturing())
+	{
+		const int period = (m_Op_Exc->m_Exc->GetSignalPeriod() > 0)
+							   ? int(m_Op_Exc->m_Exc->GetSignalPeriod() / m_Op_Exc->m_Exc->GetTimestep())
+							   : 0;
+		if (!gpu_exc_apply_devts(m_volt, m_Eng_GPU->GetDeviceVolt(), m_Eng_GPU->GetDeviceTS(),
+								 m_Eng_GPU->GetGraphTSOffset(), period, m_Eng_GPU->GetStream()))
+			m_Eng_GPU->Fail(std::string("E excitation: ") + gpu_status_message());
+		return;
+	}
 	int numTS = m_Eng->GetNumberOfTimesteps();
 	if (!gpu_exc_apply(m_volt, m_Eng_GPU->GetDeviceVolt(), numTS, SignalModulus(numTS), m_Eng_GPU->GetStream()))
 		m_Eng_GPU->Fail(std::string("E excitation: ") + gpu_status_message());
@@ -168,6 +178,16 @@ void Engine_GPU_Ext_Excitation::Apply2Current()
 {
 	if (gpu_exc_targets(m_curr) == 0 || m_Eng_GPU->Failed())
 		return;
+	if (m_Eng_GPU->GraphCapturing())
+	{
+		const int period = (m_Op_Exc->m_Exc->GetSignalPeriod() > 0)
+							   ? int(m_Op_Exc->m_Exc->GetSignalPeriod() / m_Op_Exc->m_Exc->GetTimestep())
+							   : 0;
+		if (!gpu_exc_apply_devts(m_curr, m_Eng_GPU->GetDeviceCurr(), m_Eng_GPU->GetDeviceTS(),
+								 m_Eng_GPU->GetGraphTSOffset(), period, m_Eng_GPU->GetStream()))
+			m_Eng_GPU->Fail(std::string("H excitation: ") + gpu_status_message());
+		return;
+	}
 	int numTS = m_Eng->GetNumberOfTimesteps();
 	if (!gpu_exc_apply(m_curr, m_Eng_GPU->GetDeviceCurr(), numTS, SignalModulus(numTS), m_Eng_GPU->GetStream()))
 		m_Eng_GPU->Fail(std::string("H excitation: ") + gpu_status_message());

@@ -243,6 +243,13 @@ void Engine_GPU_Ext_TFSF::DoPostVoltageUpdates()
 {
 	if (gpu_tfsf_targets(m_volt) == 0 || m_Eng_GPU->Failed())
 		return;
+	if (m_Eng_GPU->GraphCapturing())
+	{
+		if (!gpu_tfsf_apply_devts(m_volt, m_Eng_GPU->GetDeviceVolt(), m_Eng_GPU->GetDeviceTS(),
+								  m_Eng_GPU->GetGraphTSOffset(), SignalPeriodSteps(), m_Eng_GPU->GetStream()))
+			m_Eng_GPU->Fail(std::string("TFSF (post voltage update): ") + gpu_status_message());
+		return;
+	}
 	if (!gpu_tfsf_apply(m_volt, m_Eng_GPU->GetDeviceVolt(), m_Eng->GetNumberOfTimesteps(), SignalPeriodSteps(),
 						m_Eng_GPU->GetStream()))
 		m_Eng_GPU->Fail(std::string("TFSF (post voltage update): ") + gpu_status_message());
@@ -252,6 +259,13 @@ void Engine_GPU_Ext_TFSF::DoPostCurrentUpdates()
 {
 	if (gpu_tfsf_targets(m_curr) == 0 || m_Eng_GPU->Failed())
 		return;
+	if (m_Eng_GPU->GraphCapturing())
+	{
+		if (!gpu_tfsf_apply_devts(m_curr, m_Eng_GPU->GetDeviceCurr(), m_Eng_GPU->GetDeviceTS(),
+								  m_Eng_GPU->GetGraphTSOffset(), SignalPeriodSteps(), m_Eng_GPU->GetStream()))
+			m_Eng_GPU->Fail(std::string("TFSF (post current update): ") + gpu_status_message());
+		return;
+	}
 	if (!gpu_tfsf_apply(m_curr, m_Eng_GPU->GetDeviceCurr(), m_Eng->GetNumberOfTimesteps(), SignalPeriodSteps(),
 						m_Eng_GPU->GetStream()))
 		m_Eng_GPU->Fail(std::string("TFSF (post current update): ") + gpu_status_message());

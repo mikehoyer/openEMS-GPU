@@ -32,6 +32,8 @@
 typedef hipError_t gpuError_t;
 typedef hipStream_t gpuStream_t;
 typedef hipEvent_t gpuEvent_t;
+typedef hipGraph_t gpuGraph_t;
+typedef hipGraphExec_t gpuGraphExec_t;
 typedef hipDeviceProp_t gpuDeviceProp_t;
 
 #define gpuSuccess                 hipSuccess
@@ -52,6 +54,13 @@ typedef hipDeviceProp_t gpuDeviceProp_t;
 #define gpuStreamCreate            hipStreamCreate
 #define gpuStreamDestroy           hipStreamDestroy
 #define gpuStreamSynchronize       hipStreamSynchronize
+#define gpuStreamBeginCapture      hipStreamBeginCapture
+#define gpuStreamEndCapture        hipStreamEndCapture
+#define gpuStreamCaptureModeThreadLocal hipStreamCaptureModeThreadLocal
+#define gpuGraphInstantiate(e, g)  hipGraphInstantiate((e), (g), NULL, NULL, 0)
+#define gpuGraphLaunch             hipGraphLaunch
+#define gpuGraphDestroy            hipGraphDestroy
+#define gpuGraphExecDestroy        hipGraphExecDestroy
 #define gpuEventCreate             hipEventCreate
 #define gpuEventCreateWithFlags    hipEventCreateWithFlags
 #define gpuEventDisableTiming      hipEventDisableTiming
@@ -81,6 +90,8 @@ typedef hipDeviceProp_t gpuDeviceProp_t;
 typedef cudaError_t gpuError_t;
 typedef cudaStream_t gpuStream_t;
 typedef cudaEvent_t gpuEvent_t;
+typedef cudaGraph_t gpuGraph_t;
+typedef cudaGraphExec_t gpuGraphExec_t;
 typedef cudaDeviceProp gpuDeviceProp_t;
 
 #define gpuSuccess                 cudaSuccess
@@ -101,6 +112,17 @@ typedef cudaDeviceProp gpuDeviceProp_t;
 #define gpuStreamCreate            cudaStreamCreate
 #define gpuStreamDestroy           cudaStreamDestroy
 #define gpuStreamSynchronize       cudaStreamSynchronize
+#define gpuStreamBeginCapture      cudaStreamBeginCapture
+#define gpuStreamEndCapture        cudaStreamEndCapture
+#define gpuStreamCaptureModeThreadLocal cudaStreamCaptureModeThreadLocal
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12000)
+#define gpuGraphInstantiate(e, g)  cudaGraphInstantiate((e), (g), 0)
+#else
+#define gpuGraphInstantiate(e, g)  cudaGraphInstantiate((e), (g), NULL, NULL, 0)
+#endif
+#define gpuGraphLaunch             cudaGraphLaunch
+#define gpuGraphDestroy            cudaGraphDestroy
+#define gpuGraphExecDestroy        cudaGraphExecDestroy
 #define gpuEventCreate             cudaEventCreate
 #define gpuEventCreateWithFlags    cudaEventCreateWithFlags
 #define gpuEventDisableTiming      cudaEventDisableTiming

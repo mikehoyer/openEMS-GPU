@@ -52,6 +52,8 @@ public:
 
 	virtual void DoPreVoltageUpdates();
 	virtual void Apply2Voltages();
+	virtual unsigned int GraphPeriod() const {return 3;}
+	virtual unsigned int GraphState() const {return m_vrot * 3u + m_jrot;}
 
 	//! The device side, for tests (NULL before Upload).
 	const gpu_rlc* GetDeviceData() const {return m_rlc;}

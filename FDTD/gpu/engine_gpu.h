@@ -66,6 +66,16 @@ public:
 	//! Default: none.
 	virtual bool CollectCurrReadEdges(std::vector<VoltEdge>& out) const {(void)out; return true;}
 
+	//! Period (in timesteps) over which this extension's internal host-side
+	//! rotation state returns to its starting value (e.g. 3 for LumpedRLC).
+	virtual unsigned int GraphPeriod() const {return 1;}
+	//! Compact host-side state signature for graph-cache keying.
+	virtual unsigned int GraphState() const {return 0;}
+	//! First timestep >= cur_ts where this extension changes capture topology
+	//! or needs host execution (e.g. Mur m_start_TS or SteadyState eval).
+	//! Return ~0u if none.
+	virtual unsigned int NextGraphBarrier(unsigned int cur_ts) const {(void)cur_ts; return ~0u;}
+
 protected:
 	Engine_GPU_Extension(Operator_Extension* op_ext) : Engine_Extension(op_ext), m_Eng_GPU(NULL) {}
 	Engine_GPU* m_Eng_GPU;
@@ -166,6 +176,9 @@ public:
 	float* GetDeviceVolt() const {return d_volt;}
 	float* GetDeviceCurr() const {return d_curr;}
 	gpu_stream_t GetStream() const {return m_stream;}
+	bool GraphCapturing() const {return m_graph_capturing;}
+	const unsigned int* GetDeviceTS() const {return m_d_ts;}
+	unsigned int GetGraphTSOffset() const {return m_graph_ts_offset;}
 
 	//! How the host mirror (volt_ptr/curr_ptr) is kept up to date.
 	/*!
@@ -217,6 +230,13 @@ public:
 		FUSED_ON,			//!< force fused E+H stepping (2-step when eligible)
 		FUSED_ONE,			//!< force 1-step fused E+H stepping (no 2-step temporal blocking)
 		FUSED_OFF			//!< always run split UpdateVoltages + UpdateCurrents
+	};
+	//! How HIP/CUDA Graph capture is used for the time loop (OPENEMS_GPU_GRAPH).
+	enum GraphMode
+	{
+		GRAPH_AUTO,			//!< capture and replay periodic FDTD step blocks (default)
+		GRAPH_ON,			//!< force graph capture
+		GRAPH_OFF			//!< launch kernels directly each step
 	};
 	bool FusedStepping() const {return m_fused;}
 	bool Fused2Stepping() const {return m_fused2;}
@@ -305,6 +325,14 @@ protected:
 
 	virtual void InitExtensions();
 	bool IsSteadyStateEval(unsigned int ts) const;
+	unsigned int ComputeGraphBlock() const;
+	unsigned long long CurrentGraphKey() const;
+	unsigned int NextGraphBarrier(unsigned int cur_ts) const;
+	void DestroyGraphs();
+	gpu_graph_exec_t GetOrCaptureGraph(unsigned long long key, unsigned int block_steps);
+	bool StepFused2(bool capturing);
+	bool StepFused1(bool capturing);
+	bool StepSplit(bool capturing);
 
 	const Operator_GPU* m_Op_GPU;
 	gpu_core_grid m_grid;
@@ -316,6 +344,20 @@ protected:
 	float* d_curr;
 	float* d_volt_alt;	//!< ping-pong buffer for fused E+H stepping (NULL in split mode)
 	float* d_curr_alt;	//!< ping-pong buffer for fused E+H stepping (NULL in split mode)
+	float* m_volt_buf0;	//!< initial d_volt pointer for graph parity keying
+	float* m_curr_buf0;	//!< initial d_curr pointer for graph parity keying
+	unsigned int* m_d_ts;	//!< 4-byte device timestep counter for captured graphs
+	GraphMode m_graph_mode;
+	unsigned int m_graph_block;		//!< timesteps per captured graph launch
+	bool m_graph_capturing;
+	unsigned int m_graph_ts_offset;
+	struct GraphEntry
+	{
+		unsigned long long key;
+		unsigned int steps;
+		gpu_graph_exec_t exec;
+	};
+	std::vector<GraphEntry> m_graphs;
 	float* d_coeff[4];	//!< indexed by Operator_GPU::CoeffKind (COEFF_ARRAYS)
 	void* d_cidx[2];	//!< compressed, per half step: row index per cell (16 or 32 bits)
 	float* d_ctab[2];	//!< compressed, per half step: rows of 6 floats

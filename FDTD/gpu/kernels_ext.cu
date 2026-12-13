@@ -46,11 +46,11 @@ const unsigned EXC_BLOCK = 128;
 // does (signal[0] is 1 for a step excitation, and adding +0 turns -0 into
 // +0), so a finished excitation is not skipped.
 template <bool NEED_MOD>
-__global__ void __launch_bounds__(EXC_BLOCK)
-k_exc_apply(unsigned targets, const unsigned long long* __restrict__ target,
-			const unsigned* __restrict__ first, const unsigned* __restrict__ delay,
-			const float* __restrict__ amp, const float* __restrict__ signal,
-			int length, int numTS, int p, float* __restrict__ field)
+__device__ __forceinline__ void exc_apply_body(
+	unsigned targets, const unsigned long long* __restrict__ target,
+	const unsigned* __restrict__ first, const unsigned* __restrict__ delay,
+	const float* __restrict__ amp, const float* __restrict__ signal,
+	int length, int numTS, int p, float* __restrict__ field)
 {
 	const unsigned t = blockIdx.x * EXC_BLOCK + threadIdx.x;
 	if (t >= targets)
@@ -70,17 +70,39 @@ k_exc_apply(unsigned targets, const unsigned long long* __restrict__ target,
 	field[idx] = f;
 }
 
+template <bool NEED_MOD>
+__global__ void __launch_bounds__(EXC_BLOCK)
+k_exc_apply(unsigned targets, const unsigned long long* __restrict__ target,
+			const unsigned* __restrict__ first, const unsigned* __restrict__ delay,
+			const float* __restrict__ amp, const float* __restrict__ signal,
+			int length, int numTS, int p, float* __restrict__ field)
+{
+	exc_apply_body<NEED_MOD>(targets, target, first, delay, amp, signal, length, numTS, p, field);
+}
+
+template <bool NEED_MOD>
+__global__ void __launch_bounds__(EXC_BLOCK)
+k_exc_apply_devts(unsigned targets, const unsigned long long* __restrict__ target,
+				  const unsigned* __restrict__ first, const unsigned* __restrict__ delay,
+				  const float* __restrict__ amp, const float* __restrict__ signal,
+				  int length, const unsigned int* __restrict__ d_ts, unsigned int ts_offset, int p,
+				  float* __restrict__ field)
+{
+	const int numTS = (int)(*d_ts + ts_offset);
+	exc_apply_body<NEED_MOD>(targets, target, first, delay, amp, signal, length, numTS, p, field);
+}
+
 // Engine_Ext_TFSF::DoPostVoltageUpdates / DoPostCurrentUpdates:
 // one thread per target field value; entries on shared box corners run in
 // CPU traversal order. Matches engine_ext_tfsf.cpp's double promotion of
 // (1.0 - dd) * amp * sig0 and float evaluation of dd * amp * sig1.
 template <bool PERIODIC>
-__global__ void __launch_bounds__(EXC_BLOCK)
-k_tfsf_apply(unsigned targets, const unsigned long long* __restrict__ target,
-			 const unsigned* __restrict__ first, const unsigned* __restrict__ delay,
-			 const float* __restrict__ delay_delta, const float* __restrict__ amp,
-			 const float* __restrict__ signal, unsigned length, unsigned numTS, unsigned p,
-			 float* __restrict__ field)
+__device__ __forceinline__ void tfsf_apply_body(
+	unsigned targets, const unsigned long long* __restrict__ target,
+	const unsigned* __restrict__ first, const unsigned* __restrict__ delay,
+	const float* __restrict__ delay_delta, const float* __restrict__ amp,
+	const float* __restrict__ signal, unsigned length, unsigned numTS, unsigned p,
+	float* __restrict__ field)
 {
 	const unsigned t = blockIdx.x * EXC_BLOCK + threadIdx.x;
 	if (t >= targets)
@@ -113,6 +135,29 @@ k_tfsf_apply(unsigned targets, const unsigned long long* __restrict__ target,
 		f = (float)(((double)f + term0) + (double)term1);
 	}
 	field[idx] = f;
+}
+
+template <bool PERIODIC>
+__global__ void __launch_bounds__(EXC_BLOCK)
+k_tfsf_apply(unsigned targets, const unsigned long long* __restrict__ target,
+			 const unsigned* __restrict__ first, const unsigned* __restrict__ delay,
+			 const float* __restrict__ delay_delta, const float* __restrict__ amp,
+			 const float* __restrict__ signal, unsigned length, unsigned numTS, unsigned p,
+			 float* __restrict__ field)
+{
+	tfsf_apply_body<PERIODIC>(targets, target, first, delay, delay_delta, amp, signal, length, numTS, p, field);
+}
+
+template <bool PERIODIC>
+__global__ void __launch_bounds__(EXC_BLOCK)
+k_tfsf_apply_devts(unsigned targets, const unsigned long long* __restrict__ target,
+				   const unsigned* __restrict__ first, const unsigned* __restrict__ delay,
+				   const float* __restrict__ delay_delta, const float* __restrict__ amp,
+				   const float* __restrict__ signal, unsigned length, const unsigned int* __restrict__ d_ts,
+				   unsigned int ts_offset, unsigned p, float* __restrict__ field)
+{
+	const unsigned numTS = *d_ts + ts_offset;
+	tfsf_apply_body<PERIODIC>(targets, target, first, delay, delay_delta, amp, signal, length, numTS, p, field);
 }
 
 const unsigned RLC_BLOCK = 128;
@@ -564,6 +609,25 @@ bool gpu_exc_apply(const gpu_exc_list* l, float* field, int numTS, int p, gpu_st
 	return GPU_CHECK_LAUNCH();
 }
 
+bool gpu_exc_apply_devts(const gpu_exc_list* l, float* field, const unsigned int* d_ts, unsigned int ts_offset,
+						 int period, gpu_stream_t stream)
+{
+	if (!l || !d_ts || period < 0 || (l->targets > 0 && !field))
+		return GPU_CHECK(gpuErrorInvalidValue);
+	if (l->targets == 0)
+		return true;
+	unsigned blocks = (l->targets + EXC_BLOCK - 1) / EXC_BLOCK;
+	if (period > 0)
+		k_exc_apply_devts<true><<<blocks, EXC_BLOCK, 0, to_stream(stream)>>>(
+			l->targets, l->d_target, l->d_first, l->d_delay, l->d_amp, l->d_signal, l->length, d_ts, ts_offset,
+			period, field);
+	else
+		k_exc_apply_devts<false><<<blocks, EXC_BLOCK, 0, to_stream(stream)>>>(
+			l->targets, l->d_target, l->d_first, l->d_delay, l->d_amp, l->d_signal, l->length, d_ts, ts_offset, 0,
+			field);
+	return GPU_CHECK_LAUNCH();
+}
+
 struct gpu_tfsf_list
 {
 	unsigned count;
@@ -711,6 +775,25 @@ bool gpu_tfsf_apply(const gpu_tfsf_list* l, float* field, unsigned numTS, int p,
 		k_tfsf_apply<false><<<blocks, EXC_BLOCK, 0, to_stream(stream)>>>(
 			l->targets, l->d_target, l->d_first, l->d_delay, l->d_delta, l->d_amp, l->d_signal, l->length, numTS,
 			0u, field);
+	return GPU_CHECK_LAUNCH();
+}
+
+bool gpu_tfsf_apply_devts(const gpu_tfsf_list* l, float* field, const unsigned int* d_ts, unsigned int ts_offset,
+						  int p, gpu_stream_t stream)
+{
+	if (!l || !d_ts || p < 0 || (l->targets > 0 && !field))
+		return GPU_CHECK(gpuErrorInvalidValue);
+	if (l->targets == 0)
+		return true;
+	const unsigned blocks = (l->targets + EXC_BLOCK - 1) / EXC_BLOCK;
+	if (p > 0)
+		k_tfsf_apply_devts<true><<<blocks, EXC_BLOCK, 0, to_stream(stream)>>>(
+			l->targets, l->d_target, l->d_first, l->d_delay, l->d_delta, l->d_amp, l->d_signal, l->length, d_ts,
+			ts_offset, (unsigned)p, field);
+	else
+		k_tfsf_apply_devts<false><<<blocks, EXC_BLOCK, 0, to_stream(stream)>>>(
+			l->targets, l->d_target, l->d_first, l->d_delay, l->d_delta, l->d_amp, l->d_signal, l->length, d_ts,
+			ts_offset, 0u, field);
 	return GPU_CHECK_LAUNCH();
 }
 
@@ -1605,6 +1688,18 @@ k_ss_record(unsigned count, unsigned stride, unsigned rel_pos, const unsigned lo
 	records[(size_t)i * stride + rel_pos] = volt[target[i]];
 }
 
+__global__ void __launch_bounds__(SS_BLOCK)
+k_ss_record_devts(unsigned count, unsigned stride, const unsigned int* __restrict__ d_ts, unsigned int ts_offset,
+				  const unsigned long long* __restrict__ target, const float* __restrict__ volt,
+				  float* __restrict__ records)
+{
+	const unsigned i = blockIdx.x * SS_BLOCK + threadIdx.x;
+	if (i >= count)
+		return;
+	const unsigned rel_pos = (*d_ts + ts_offset) % stride;
+	records[(size_t)i * stride + rel_pos] = volt[target[i]];
+}
+
 struct gpu_ss
 {
 	unsigned count;
@@ -1676,6 +1771,19 @@ bool gpu_ss_record(const gpu_ss* ss, const float* volt, unsigned rel_pos, gpu_st
 	const unsigned blocks = (ss->count + SS_BLOCK - 1) / SS_BLOCK;
 	k_ss_record<<<blocks, SS_BLOCK, 0, to_stream(stream)>>>(ss->count, 2 * ss->period, rel_pos, ss->d_target, volt,
 															 ss->d_records);
+	return GPU_CHECK_LAUNCH();
+}
+
+bool gpu_ss_record_devts(const gpu_ss* ss, const float* volt, const unsigned int* d_ts, unsigned int ts_offset,
+						 gpu_stream_t stream)
+{
+	if (!ss || !d_ts || (ss->count > 0 && ss->period > 0 && !volt))
+		return GPU_CHECK(gpuErrorInvalidValue);
+	if (ss->count == 0 || ss->period == 0)
+		return true;
+	const unsigned blocks = (ss->count + SS_BLOCK - 1) / SS_BLOCK;
+	k_ss_record_devts<<<blocks, SS_BLOCK, 0, to_stream(stream)>>>(ss->count, 2 * ss->period, d_ts, ts_offset,
+																  ss->d_target, volt, ss->d_records);
 	return GPU_CHECK_LAUNCH();
 }
 

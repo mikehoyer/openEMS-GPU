@@ -31,6 +31,8 @@
 
 typedef void* gpu_stream_t;	// 0 is the default stream
 typedef void* gpu_event_t;
+typedef void* gpu_graph_t;
+typedef void* gpu_graph_exec_t;
 
 struct gpu_device_info
 {
@@ -100,6 +102,17 @@ bool gpu_event_record(gpu_event_t ev, gpu_stream_t stream);
 bool gpu_event_elapsed_ms(gpu_event_t start, gpu_event_t stop, float* ms);
 // Waits until the work queued before the event is done.
 bool gpu_event_sync(gpu_event_t ev);
+
+// Stream-captured graphs (HIP/CUDA Graph API) and device timestep counter
+// for zero-overhead replay of periodic FDTD step blocks.
+bool gpu_stream_begin_capture(gpu_stream_t stream);
+bool gpu_stream_end_capture(gpu_stream_t stream, gpu_graph_t* graph);
+bool gpu_graph_instantiate(gpu_graph_exec_t* exec, gpu_graph_t graph);
+bool gpu_graph_launch(gpu_graph_exec_t exec, gpu_stream_t stream);
+bool gpu_graph_destroy(gpu_graph_t graph);
+bool gpu_graph_exec_destroy(gpu_graph_exec_t exec);
+bool gpu_ts_set(unsigned int* d_ts, unsigned int val, gpu_stream_t stream);
+bool gpu_ts_add(unsigned int* d_ts, unsigned int delta, gpu_stream_t stream);
 
 // Runs the probe kernels on the current device.
 bool gpu_probe_fp_semantics(gpu_fp_semantics* out);
@@ -366,6 +379,10 @@ unsigned gpu_exc_targets(const gpu_exc_list* list);		// distinct targets
 unsigned gpu_exc_max_run(const gpu_exc_list* list);		// most entries on one target (>1: duplicates)
 size_t gpu_exc_device_bytes(const gpu_exc_list* list);
 bool gpu_exc_apply(const gpu_exc_list* list, float* field, int numTS, int p, gpu_stream_t stream);
+// Device-timestep variant for captured graphs: reads numTS = *d_ts + ts_offset;
+// period > 0 for periodic signals, 0 for non-periodic (p = numTS + 1).
+bool gpu_exc_apply_devts(const gpu_exc_list* list, float* field, const unsigned int* d_ts, unsigned int ts_offset,
+						 int period, gpu_stream_t stream);
 
 // ---- TFSF plane-wave excitation (kernels_ext.cu) -------------------------
 //
@@ -389,6 +406,8 @@ unsigned gpu_tfsf_targets(const gpu_tfsf_list* list);
 unsigned gpu_tfsf_max_run(const gpu_tfsf_list* list);
 size_t gpu_tfsf_device_bytes(const gpu_tfsf_list* list);
 bool gpu_tfsf_apply(const gpu_tfsf_list* list, float* field, unsigned numTS, int p, gpu_stream_t stream);
+bool gpu_tfsf_apply_devts(const gpu_tfsf_list* list, float* field, const unsigned int* d_ts, unsigned int ts_offset,
+						  int p, gpu_stream_t stream);
 
 // ---- Lumped RLC (kernels_ext.cu) -----------------------------------------
 //
@@ -609,6 +628,8 @@ gpu_ss* gpu_ss_create(unsigned count, unsigned period, const unsigned long long*
 void gpu_ss_destroy(gpu_ss* ss);
 size_t gpu_ss_device_bytes(const gpu_ss* ss);
 bool gpu_ss_record(const gpu_ss* ss, const float* volt, unsigned rel_pos, gpu_stream_t stream);
+bool gpu_ss_record_devts(const gpu_ss* ss, const float* volt, const unsigned int* d_ts, unsigned int ts_offset,
+						 gpu_stream_t stream);
 // Downloads [count][2*period] floats. Synchronous.
 bool gpu_ss_download(const gpu_ss* ss, float* out, gpu_stream_t stream);
 
