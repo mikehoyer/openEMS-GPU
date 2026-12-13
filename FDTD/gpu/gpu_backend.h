@@ -366,6 +366,29 @@ unsigned gpu_exc_max_run(const gpu_exc_list* list);		// most entries on one targ
 size_t gpu_exc_device_bytes(const gpu_exc_list* list);
 bool gpu_exc_apply(const gpu_exc_list* list, float* field, int numTS, int p, gpu_stream_t stream);
 
+// ---- TFSF plane-wave excitation (kernels_ext.cu) -------------------------
+//
+// Device side of Engine_Ext_TFSF (engine_ext_tfsf.cpp). Each entry e adds a
+// linearly interpolated delayed sample of `signal` to one field value:
+//   f = (float)(((double)f + (1.0 - (double)dd) * (double)amp * (double)s0)
+//               + (double)((dd * amp) * s1))
+// where s0 = signal[lookup(d)] and s1 = signal[lookup(d+1)], matching the
+// CPU's double promotion of (1.0 - dd) and float product dd * amp * s1.
+// Entries sharing a target (box corners) are grouped by target with a stable
+// sort and applied sequentially in CPU traversal order.
+struct gpu_tfsf_list;
+
+size_t gpu_tfsf_bytes_needed(unsigned count, unsigned targets, unsigned length);
+gpu_tfsf_list* gpu_tfsf_create(unsigned count, const unsigned long long* target, const unsigned* delay,
+							   const float* delay_delta, const float* amp, const float* signal, unsigned length,
+							   gpu_stream_t stream);
+void gpu_tfsf_destroy(gpu_tfsf_list* list);
+unsigned gpu_tfsf_count(const gpu_tfsf_list* list);
+unsigned gpu_tfsf_targets(const gpu_tfsf_list* list);
+unsigned gpu_tfsf_max_run(const gpu_tfsf_list* list);
+size_t gpu_tfsf_device_bytes(const gpu_tfsf_list* list);
+bool gpu_tfsf_apply(const gpu_tfsf_list* list, float* field, unsigned numTS, int p, gpu_stream_t stream);
+
 // ---- Lumped RLC (kernels_ext.cu) -----------------------------------------
 //
 // Series RLC and parallel RLC with L, the device side of Engine_Ext_LumpedRLC

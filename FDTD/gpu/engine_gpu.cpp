@@ -17,6 +17,7 @@
 
 #include "engine_gpu.h"
 #include "engine_gpu_ext_excitation.h"
+#include "engine_gpu_ext_tfsf.h"
 #include "engine_gpu_ext_upml.h"
 #include "engine_gpu_ext_lumpedrlc.h"
 #include "engine_gpu_ext_mur.h"
@@ -127,8 +128,11 @@ Engine_GPU::ExtSupport Engine_GPU::ClassifyExtension(const Operator_Extension* e
 		return EXT_UNSUPPORTED;
 	}
 	if (dynamic_cast<const Operator_Ext_TFSF*>(ext))
+	{
 		tag = "TFSF";
-	else if (dynamic_cast<const Operator_Ext_SteadyState*>(ext))
+		return EXT_SUPPORTED;
+	}
+	if (dynamic_cast<const Operator_Ext_SteadyState*>(ext))
 		tag = "steady state";
 	else if (dynamic_cast<const Operator_Ext_Cylinder*>(ext))
 		tag = "cylindrical coordinates";
@@ -383,6 +387,8 @@ void Engine_GPU::InitExtensions()
 				eng_ext = new Engine_GPU_Ext_Debye(deb);
 			else if (Operator_Ext_Absorbing_BC* abc = dynamic_cast<Operator_Ext_Absorbing_BC*>(op_ext))
 				eng_ext = new Engine_GPU_Ext_AbsorbingBC(abc);
+			else if (Operator_Ext_TFSF* tfsf = dynamic_cast<Operator_Ext_TFSF*>(op_ext))
+				eng_ext = new Engine_GPU_Ext_TFSF(tfsf);
 		}
 		if (eng_ext && m_fault_priority && !dynamic_cast<Engine_GPU_Ext_UPML*>(eng_ext))
 			eng_ext->SetPriority(m_fault_priority_value);

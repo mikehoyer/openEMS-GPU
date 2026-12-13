@@ -70,6 +70,51 @@ k_exc_apply(unsigned targets, const unsigned long long* __restrict__ target,
 	field[idx] = f;
 }
 
+// Engine_Ext_TFSF::DoPostVoltageUpdates / DoPostCurrentUpdates:
+// one thread per target field value; entries on shared box corners run in
+// CPU traversal order. Matches engine_ext_tfsf.cpp's double promotion of
+// (1.0 - dd) * amp * sig0 and float evaluation of dd * amp * sig1.
+template <bool PERIODIC>
+__global__ void __launch_bounds__(EXC_BLOCK)
+k_tfsf_apply(unsigned targets, const unsigned long long* __restrict__ target,
+			 const unsigned* __restrict__ first, const unsigned* __restrict__ delay,
+			 const float* __restrict__ delay_delta, const float* __restrict__ amp,
+			 const float* __restrict__ signal, unsigned length, unsigned numTS, unsigned p,
+			 float* __restrict__ field)
+{
+	const unsigned t = blockIdx.x * EXC_BLOCK + threadIdx.x;
+	if (t >= targets)
+		return;
+	const unsigned long long idx = target[t];
+	float f = field[idx];
+	const unsigned end = first[t + 1];
+	for (unsigned e = first[t]; e < end; ++e)
+	{
+		const unsigned d0 = delay[e];
+		const unsigned d1 = d0 + 1u;
+		unsigned i0 = (numTS < d0) ? 0u : (numTS - d0);
+		unsigned i1 = (numTS < d1) ? 0u : (numTS - d1);
+		if (PERIODIC)
+		{
+			i0 %= p;
+			i1 %= p;
+		}
+		else
+		{
+			if (i0 >= length)
+				i0 = 0u;
+			if (i1 >= length)
+				i1 = 0u;
+		}
+		const float dd = delay_delta[e];
+		const float a = amp[e];
+		const double term0 = (1.0 - (double)dd) * (double)a * (double)signal[i0];
+		const float term1 = (dd * a) * signal[i1];
+		f = (float)(((double)f + term0) + (double)term1);
+	}
+	field[idx] = f;
+}
+
 const unsigned RLC_BLOCK = 128;
 
 // Engine_Ext_LumpedRLC::DoPreVoltageUpdates for every entry (in any order:
@@ -516,6 +561,156 @@ bool gpu_exc_apply(const gpu_exc_list* l, float* field, int numTS, int p, gpu_st
 	else
 		k_exc_apply<true><<<blocks, EXC_BLOCK, 0, to_stream(stream)>>>(
 			l->targets, l->d_target, l->d_first, l->d_delay, l->d_amp, l->d_signal, l->length, numTS, p, field);
+	return GPU_CHECK_LAUNCH();
+}
+
+struct gpu_tfsf_list
+{
+	unsigned count;
+	unsigned targets;
+	unsigned max_run;
+	unsigned length;
+	size_t bytes;
+	unsigned long long* d_target;
+	unsigned* d_first;
+	unsigned* d_delay;
+	float* d_delta;
+	float* d_amp;
+	float* d_signal;
+};
+
+size_t gpu_tfsf_bytes_needed(unsigned count, unsigned targets, unsigned length)
+{
+	if (count == 0)
+		return 0;
+	const size_t sig_len = length > 0 ? length : 1;
+	return (size_t)targets * sizeof(unsigned long long) + ((size_t)targets + 1) * sizeof(unsigned)
+		   + (size_t)count * sizeof(unsigned) + (size_t)2 * count * sizeof(float) + sig_len * sizeof(float);
+}
+
+void gpu_tfsf_destroy(gpu_tfsf_list* l)
+{
+	if (!l)
+		return;
+	gpu_free(l->d_target);
+	gpu_free(l->d_first);
+	gpu_free(l->d_delay);
+	gpu_free(l->d_delta);
+	gpu_free(l->d_amp);
+	gpu_free(l->d_signal);
+	delete l;
+}
+
+gpu_tfsf_list* gpu_tfsf_create(unsigned count, const unsigned long long* target, const unsigned* delay,
+							   const float* delay_delta, const float* amp, const float* signal, unsigned length,
+							   gpu_stream_t stream)
+{
+	gpu_tfsf_list* l = new (std::nothrow) gpu_tfsf_list();
+	if (!l)
+	{
+		GPU_CHECK(gpuErrorInvalidValue);
+		return NULL;
+	}
+	l->count = count;
+	l->length = length;
+	if (count == 0)
+		return l;
+	if (!target || !delay || !delay_delta || !amp || !signal || length == 0)
+	{
+		delete l;
+		GPU_CHECK(gpuErrorInvalidValue);
+		return NULL;
+	}
+
+	std::vector<unsigned> order(count);
+	for (unsigned n = 0; n < count; ++n)
+		order[n] = n;
+	std::stable_sort(order.begin(), order.end(),
+					 [target](unsigned a, unsigned b) { return target[a] < target[b]; });
+
+	std::vector<unsigned long long> h_target;
+	std::vector<unsigned> h_first;
+	std::vector<unsigned> h_delay(count);
+	std::vector<float> h_delta(count);
+	std::vector<float> h_amp(count);
+	for (unsigned n = 0; n < count; ++n)
+	{
+		const unsigned src = order[n];
+		if (n == 0 || target[src] != h_target.back())
+		{
+			h_target.push_back(target[src]);
+			h_first.push_back(n);
+		}
+		h_delay[n] = delay[src];
+		h_delta[n] = delay_delta[src];
+		h_amp[n] = amp[src];
+	}
+	h_first.push_back(count);
+	l->targets = (unsigned)h_target.size();
+	l->max_run = 0;
+	for (unsigned t = 0; t < l->targets; ++t)
+		l->max_run = std::max(l->max_run, h_first[t + 1] - h_first[t]);
+
+	const size_t b_target = h_target.size() * sizeof(unsigned long long);
+	const size_t b_first = h_first.size() * sizeof(unsigned);
+	const size_t b_delay = (size_t)count * sizeof(unsigned);
+	const size_t b_delta = (size_t)count * sizeof(float);
+	const size_t b_amp = (size_t)count * sizeof(float);
+	const size_t b_signal = (size_t)length * sizeof(float);
+	bool ok = gpu_malloc((void**)&l->d_target, b_target) && gpu_malloc((void**)&l->d_first, b_first)
+			  && gpu_malloc((void**)&l->d_delay, b_delay) && gpu_malloc((void**)&l->d_delta, b_delta)
+			  && gpu_malloc((void**)&l->d_amp, b_amp) && gpu_malloc((void**)&l->d_signal, b_signal);
+	ok = ok && gpu_memcpy_h2d(l->d_target, h_target.data(), b_target, stream)
+		 && gpu_memcpy_h2d(l->d_first, h_first.data(), b_first, stream)
+		 && gpu_memcpy_h2d(l->d_delay, h_delay.data(), b_delay, stream)
+		 && gpu_memcpy_h2d(l->d_delta, h_delta.data(), b_delta, stream)
+		 && gpu_memcpy_h2d(l->d_amp, h_amp.data(), b_amp, stream)
+		 && gpu_memcpy_h2d(l->d_signal, signal, b_signal, stream)
+		 && gpu_stream_sync(stream);
+	if (!ok)
+	{
+		gpu_tfsf_destroy(l);
+		return NULL;
+	}
+	l->bytes = b_target + b_first + b_delay + b_delta + b_amp + b_signal;
+	return l;
+}
+
+unsigned gpu_tfsf_count(const gpu_tfsf_list* l)
+{
+	return l ? l->count : 0;
+}
+
+unsigned gpu_tfsf_targets(const gpu_tfsf_list* l)
+{
+	return l ? l->targets : 0;
+}
+
+unsigned gpu_tfsf_max_run(const gpu_tfsf_list* l)
+{
+	return l ? l->max_run : 0;
+}
+
+size_t gpu_tfsf_device_bytes(const gpu_tfsf_list* l)
+{
+	return l ? l->bytes : 0;
+}
+
+bool gpu_tfsf_apply(const gpu_tfsf_list* l, float* field, unsigned numTS, int p, gpu_stream_t stream)
+{
+	if (!l || p < 0 || (l->targets > 0 && !field))
+		return GPU_CHECK(gpuErrorInvalidValue);
+	if (l->targets == 0)
+		return true;
+	const unsigned blocks = (l->targets + EXC_BLOCK - 1) / EXC_BLOCK;
+	if (p > 0)
+		k_tfsf_apply<true><<<blocks, EXC_BLOCK, 0, to_stream(stream)>>>(
+			l->targets, l->d_target, l->d_first, l->d_delay, l->d_delta, l->d_amp, l->d_signal, l->length, numTS,
+			(unsigned)p, field);
+	else
+		k_tfsf_apply<false><<<blocks, EXC_BLOCK, 0, to_stream(stream)>>>(
+			l->targets, l->d_target, l->d_first, l->d_delay, l->d_delta, l->d_amp, l->d_signal, l->length, numTS,
+			0u, field);
 	return GPU_CHECK_LAUNCH();
 }
 
