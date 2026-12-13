@@ -7,8 +7,10 @@ not the end of the run).
               directory, loaded through LD_LIBRARY_PATH): Run(engine='gpu')
               raises ValueError naming ENABLE_GPU; the CLI there rejects
               --engine=gpu too
-  tfsf        python/Tests/PlaneWave_TFSF.py with engine='gpu': Run returns 4,
-              stderr names the TFSF extension, the interpreter carries on
+  cylindrical python/Tests/Cylindrical_Cavity.py with engine='gpu': Run returns
+              4, stderr names cylindrical coordinates, the interpreter carries on
+  tfsf        python/Tests/PlaneWave_TFSF.py with engine='gpu': runs on the GPU
+              and the interpreter carries on
   gpu_run     a model with probes and an NF2FF FD box, engine='gpu',
               gpu_device as an int: one 'Create FDTD engine (GPU' banner
               naming the device; with a device error injected at timestep
@@ -26,14 +28,14 @@ not the end of the run).
               extension that outranks the UPML); at 1e6 (a tie the sort
               resolves in the UPML's favour) and below it the run completes
               with the same probe values as without the hook
-  debye       python/Tests/Debye_Substrate.py with engine='gpu': Run returns
-              4, stderr names the Debye extension, the interpreter carries on
+  debye       python/Tests/Debye_Substrate.py (with float shim) with
+              engine='gpu': runs on the GPU and the interpreter carries on
   mu_dispersive
               a Lorentz/Drude slab with a magnetic dispersion (mue_plasma:
               together with eps_plasma, alone, and only in the second of two
-              orders): Run returns 4 and stderr names the mu-dispersive
-              material's magnetic (current) ADE; the CLI exits 4 with the
-              same message; the electric-only slab (the control) runs
+              orders) and the electric-only control: every case runs 100
+              timesteps on the GPU and matches the multithreaded CPU probe
+              files bit-for-bit; the CLI exits 0 on mu_double.xml
   coeff_env   pml_box (CLI, 50 timesteps, --verbose=1) under the tuning
               variables: OPENEMS_GPU_COEFF unset, =compressed and =arrays log
               the coefficient form and give identical probes and dumps (as
@@ -60,6 +62,7 @@ import textwrap
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
+CYL_SCRIPT = os.path.join(REPO, 'python', 'Tests', 'Cylindrical_Cavity.py')
 TFSF_SCRIPT = os.path.join(REPO, 'python', 'Tests', 'PlaneWave_TFSF.py')
 DEBYE_SCRIPT = os.path.join(REPO, 'python', 'Tests', 'Debye_Substrate.py')
 
@@ -171,6 +174,36 @@ def check_cpu_only(args, work):
     return c
 
 
+def check_cylindrical(args, work):
+    c = Check('cylindrical')
+    tmp = os.path.join(work, 'cylindrical')
+    os.makedirs(tmp, exist_ok=True)
+    kw = dict(engine='gpu', gpu_device=args.gpu_device)
+    code = 'ENGINE_KW = %r\n' % kw + PATCH + textwrap.dedent('''
+        import runpy
+        try:
+            runpy.run_path(%r, run_name='__main__')
+        except SystemExit as e:
+            if e.code not in (0, None):
+                raise
+        print('ALIVE', flush=True)
+    ''' % CYL_SCRIPT)
+    rc, out, err = run_child(code, {'TMPDIR': tmp, 'TMP': tmp, 'TEMP': tmp}, cwd=tmp)
+    m = re.search(r'RUN_RETURNED=(.*)', out)
+    c.expect(m is not None and m.group(1) == '4', 'Run returns 4 (got %s)' % (m.group(1) if m else 'nothing'))
+    c.expect('not supported by the GPU engine' in err and 'cylindrical coordinates' in err,
+             'stderr names cylindrical coordinates')
+    line = next((l for l in err.splitlines() if 'cylindrical coordinates' in l), '')
+    if line:
+        print('    stderr: ' + line.strip())
+    c.expect('Setup failed, error code: 4' in out, "Python's Run reports 'Setup failed, error code: 4'")
+    c.expect(not re.search(r'^Create FDTD engine \(GPU', out, re.M), 'no GPU engine was created')
+    c.expect(rc == 0 and 'ALIVE' in out, 'the interpreter carries on (exit %d)' % rc)
+    if c.fails:
+        show_tail(out, err)
+    return c
+
+
 def check_tfsf(args, work):
     c = Check('tfsf')
     tmp = os.path.join(work, 'tfsf')
@@ -187,13 +220,9 @@ def check_tfsf(args, work):
     ''' % TFSF_SCRIPT)
     rc, out, err = run_child(code, {'TMPDIR': tmp, 'TMP': tmp, 'TEMP': tmp}, cwd=tmp)
     m = re.search(r'RUN_RETURNED=(.*)', out)
-    c.expect(m is not None and m.group(1) == '4', 'Run returns 4 (got %s)' % (m.group(1) if m else 'nothing'))
-    c.expect('Total-Field/Scattered-Field' in err and 'TFSF' in err, 'stderr names the TFSF extension')
-    line = next((l for l in err.splitlines() if 'Total-Field' in l), '')
-    if line:
-        print('    stderr: ' + line.strip())
-    c.expect('Setup failed, error code: 4' in out, "Python's Run reports 'Setup failed, error code: 4'")
-    c.expect(not re.search(r'^Create FDTD engine \(GPU', out, re.M), 'no GPU engine was created')
+    c.expect(m is not None and m.group(1) == 'None', 'Run returns normally (got %s)' % (m.group(1) if m else 'nothing'))
+    c.expect(re.search(r'^Create FDTD engine \(GPU', out, re.M) is not None, 'GPU engine was created')
+    c.expect('not supported by the GPU engine' not in err, 'no refusal error on stderr')
     c.expect(rc == 0 and 'ALIVE' in out, 'the interpreter carries on (exit %d)' % rc)
     if c.fails:
         show_tail(out, err)
@@ -403,13 +432,9 @@ def check_debye(args, work):
     ''' % DEBYE_SCRIPT)
     rc, out, err = run_child(code, {'TMPDIR': tmp, 'TMP': tmp, 'TEMP': tmp}, cwd=tmp)
     m = re.search(r'RUN_RETURNED=(.*)', out)
-    c.expect(m is not None and m.group(1) == '4', 'Run returns 4 (got %s)' % (m.group(1) if m else 'nothing'))
-    line = next((l for l in err.splitlines() if 'not supported by the GPU engine' in l), '')
-    c.expect('Debye Dispersive Material Extension (Debye)' in line, 'stderr names the Debye extension')
-    if line:
-        print('    stderr: ' + line.strip())
-    c.expect('Setup failed, error code: 4' in out, "Python's Run reports 'Setup failed, error code: 4'")
-    c.expect(not re.search(r'^Create FDTD engine \(GPU', out, re.M), 'no GPU engine was created')
+    c.expect(m is not None and m.group(1) == 'None', 'Run returns normally (got %s)' % (m.group(1) if m else 'nothing'))
+    c.expect(re.search(r'^Create FDTD engine \(GPU', out, re.M) is not None, 'GPU engine was created')
+    c.expect('not supported by the GPU engine' not in err, 'no refusal error on stderr')
     c.expect(rc == 0 and 'ALIVE' in out, 'the interpreter carries on (exit %d)' % rc)
     if c.fails:
         show_tail(out, err)
@@ -437,59 +462,57 @@ def check_mu_dispersive(args, work):
         from CSXCAD.CSProperties import CSPropLorentzMaterial
         from openEMS import openEMS
         for tag, order, props in %r:
-            fdtd = openEMS(NrTS=100, EndCriteria=0)
-            fdtd.SetGaussExcite(5e9, 4e9)
-            fdtd.SetBoundaryCond(['PEC', 'PEC', 'PMC', 'PMC', 'PML_8', 'PML_8'])
-            csx = ContinuousStructure()
-            fdtd.SetCSX(csx)
-            g = csx.GetGrid()
-            g.SetDeltaUnit(1e-3)
-            g.SetLines('x', [0, 0.5, 1])
-            g.SetLines('y', [0, 0.5, 1])
-            g.SetLines('z', np.arange(0, 30.5, 0.5))
-            csx.AddExcitation('plane', exc_type=0, exc_val=[1, 0, 0]).AddBox([0, 0, 6], [1, 1, 6])
-            csx.AddProbe('et', p_type=2).AddPoint([0.5, 0.5, 20])
-            m = CSPropLorentzMaterial(csx.GetParameterSet(), order=order)
-            m.SetName('slab_' + tag)
-            for o, p in enumerate(props):
-                m.SetDispersiveMaterialProperty(o, **p)
-            csx.AddProperty(m)
-            m.AddBox([0, 0, 10], [1, 1, 15], priority=10)
+            def make_fdtd():
+                f = openEMS(NrTS=100, EndCriteria=0)
+                f.SetGaussExcite(5e9, 4e9)
+                f.SetBoundaryCond(['PEC', 'PEC', 'PMC', 'PMC', 'PML_8', 'PML_8'])
+                csx = ContinuousStructure()
+                f.SetCSX(csx)
+                g = csx.GetGrid()
+                g.SetDeltaUnit(1e-3)
+                g.SetLines('x', [0, 0.5, 1])
+                g.SetLines('y', [0, 0.5, 1])
+                g.SetLines('z', np.arange(0, 30.5, 0.5))
+                csx.AddExcitation('plane', exc_type=0, exc_val=[1, 0, 0]).AddBox([0, 0, 6], [1, 1, 6])
+                csx.AddProbe('et', p_type=2).AddPoint([0.5, 0.5, 20])
+                m = CSPropLorentzMaterial(csx.GetParameterSet(), order=order)
+                m.SetName('slab_' + tag)
+                for o, p in enumerate(props):
+                    m.SetDispersiveMaterialProperty(o, **p)
+                csx.AddProperty(m)
+                m.AddBox([0, 0, 10], [1, 1, 15], priority=10)
+                return f
+            fdtd = make_fdtd()
             if tag == 'double':
                 fdtd.Write2XML(os.path.join(%r, 'mu_double.xml'))
             print('BEGIN %%s' %% tag, flush=True)
             ec = fdtd.Run(os.path.join(%r, 'mu_' + tag), engine='gpu', gpu_device=%r)
             print('RUN_%%s=%%r' %% (tag, ec), flush=True)
+            fdtd_cpu = make_fdtd()
+            fdtd_cpu.Run(os.path.join(%r, 'mu_cpu_' + tag), engine='multithreaded')
         print('ALIVE', flush=True)
-    ''' % (MU_CASES, work, work, dev))
+    ''' % (MU_CASES, work, work, dev, work))
     rc, out, err = run_child(code, cwd=work)
-    errs = [l for l in err.splitlines() if 'not supported by the GPU engine' in l]
-    feature = 'Drude/Lorentz Dispersive Material Extension (mu-dispersive Lorentz/Drude material'
-    for n, (tag, _, _) in enumerate(MU_CASES[:-1]):
+    for tag, _, _ in MU_CASES:
         m = re.search(r'RUN_%s=(.*)' % tag, out)
-        c.expect(m is not None and m.group(1) == '4', '%s: Run returns 4 (got %s)'
-                 % (tag, m.group(1) if m else 'nothing'))
         part = out.split('BEGIN %s' % tag)[-1].split('BEGIN')[0]
-        c.expect('Setup failed, error code: 4' in part and not re.search(r'^Create FDTD engine', part, re.M),
-                 "%s: Python reports 'Setup failed, error code: 4' and no engine was created" % tag)
-        c.expect(len(errs) > n and feature in errs[n], '%s: stderr names the magnetic (current) ADE' % tag)
-    if errs:
-        print('    stderr: ' + errs[0].strip())
-    m = re.search(r'RUN_eps=(.*)', out)
-    part = out.split('BEGIN eps')[-1]
-    c.expect(m is not None and m.group(1) == 'None' and 'Time for 100 iterations' in part
-             and re.search(r'^Create FDTD engine \(GPU', part, re.M),
-             'eps (electric only, the control): runs 100 timesteps on the GPU')
+        c.expect(m is not None and m.group(1) == 'None' and 'Time for 100 iterations' in part
+                 and re.search(r'^Create FDTD engine \(GPU', part, re.M) is not None,
+                 '%s: runs 100 timesteps on the GPU' % tag)
+        gpu_p = open(os.path.join(work, 'mu_' + tag, 'et'), 'rb').read().split(b'\n')[1:]
+        cpu_p = open(os.path.join(work, 'mu_cpu_' + tag, 'et'), 'rb').read().split(b'\n')[1:]
+        c.expect(bool(gpu_p) and gpu_p == cpu_p, '%s: GPU probe matches multithreaded CPU bit-for-bit' % tag)
     c.expect(rc == 0 and 'ALIVE' in out, 'the interpreter carries on (exit %d)' % rc)
-    # the CLI returns SetupFDTD's code
     sys.path.insert(0, HERE)
     import compare
     exe = os.path.join(compare.PREFIX, 'bin', 'openEMS')
     xml = os.path.join(work, 'mu_double.xml')
-    p = subprocess.run([exe, xml, '--engine=gpu', '--gpu-device=%s' % args.gpu_device], cwd=work,
+    cli_dir = os.path.join(work, 'mu_double_cli')
+    os.makedirs(cli_dir, exist_ok=True)
+    p = subprocess.run([exe, xml, '--engine=gpu', '--gpu-device=%s' % args.gpu_device], cwd=cli_dir,
                        capture_output=True, text=True, errors='replace', timeout=600)
-    c.expect(p.returncode == 4 and feature in p.stderr,
-             'the CLI exits 4 with the same message (exit %d)' % p.returncode)
+    c.expect(p.returncode == 0 and 'Time for 100 iterations' in p.stdout,
+             'the CLI runs mu_double.xml on GPU (exit %d)' % p.returncode)
     if c.fails:
         show_tail(out, err)
     return c
@@ -562,9 +585,9 @@ def check_coeff_env(args, work):
     return c
 
 
-CHECKS = {'cpu_only': check_cpu_only, 'tfsf': check_tfsf, 'gpu_run': check_gpu_run, 'fault': check_fault,
-          'upml_order': check_upml_order, 'debye': check_debye, 'mu_dispersive': check_mu_dispersive,
-          'coeff_env': check_coeff_env}
+CHECKS = {'cpu_only': check_cpu_only, 'cylindrical': check_cylindrical, 'tfsf': check_tfsf, 'gpu_run': check_gpu_run,
+          'fault': check_fault, 'upml_order': check_upml_order, 'debye': check_debye,
+          'mu_dispersive': check_mu_dispersive, 'coeff_env': check_coeff_env}
 
 
 def main():
