@@ -287,8 +287,8 @@ python3 -m unittest discover -s python/Tests -p "test_*.py" -v
 ```
 
 **GPU engine:** the Python suite on the GPU, with the scripts unmodified
-(`tests/gpu/expected_fail.txt` lists the ones it refuses), and the bitwise
-comparison against the multi-threaded engine:
+(`tests/gpu/expected_fail.txt` lists any excluded or upstream-broken scripts),
+and the bitwise comparison against the multi-threaded engine:
 ```bash
 tests/gpu/run_python_suite_gpu.sh --gpu-device 1
 python3 tests/gpu/compare.py --cmp gpu --gpu-device 1 --all

@@ -6,7 +6,7 @@ engines. None of this is installed or run by the normal build.
 | Path | What it is |
 | --- | --- |
 | `env/build_prefix.sh` | builds fparser, CSXCAD and this tree into a private prefix (`~/opt/openEMS-gpu`) with its own venv |
-| `env/fetch_rocm.sh` | unpacks a pinned ROCm into the prefix (the distribution's ROCm 5.7 cannot run on this kernel) |
+| `env/fetch_rocm.sh` | unpacks a pinned ROCm into the prefix (for systems where the distribution's ROCm package is too old for the host kernel) |
 | `env/check_build_parity.sh` | checks that an `ENABLE_GPU=OFF` build is unchanged |
 | `env/cuda_compile_check.sh` | compiles the CUDA backend in a container: nvcc directly, and the standalone kernel project (`cmake -S FDTD/gpu`) with no warnings and `--fmad=false` on every nvcc line |
 | `env/fetch_cmake.sh` | unpacks a pinned Kitware CMake into the prefix, for the CUDA containers, which have none |
@@ -17,10 +17,10 @@ engines. None of this is installed or run by the normal build.
 | `compare.py` | runs the model zoo with two engines and checks the results are bitwise identical |
 | `test_engine_select.py`, `test_endcriteria.py`, `test_mirror.py`, `test_fd.py` | engine selection and failure paths, end criteria, host mirror, frequency-domain dumps (see below) |
 | `test_user_scale.py` | user-scale validation: a 10-12 M-cell PCB, bitwise at 3000 and 100k steps, exact end criteria, throughput and device memory (see below) |
-| `run_python_suite_gpu.sh`, `expected_fail.txt` | the Python suite under `OPENEMS_ENGINE=gpu`, and the scripts the GPU engine refuses |
+| `run_python_suite_gpu.sh`, `expected_fail.txt` | the Python suite under `OPENEMS_ENGINE=gpu`, and any excluded or upstream-broken scripts |
 | `run_python_test.py` | runs an unmodified Python script (e.g. `python/Tests/LumpedRLC.py`) with every `Run()` defaulting to one engine; passes when the script exits 0 and every run printed that engine's banner |
 | `models/` | the model zoo, plus `bench_box.py` (throughput benchmark) and `user_pcb_12M.py` (the user-scale PCB, not in `--all`) |
-| `baseline/` | measured numbers: `cpu_baseline.txt` (G00), `gpu_results.txt` (G14) |
+| `baseline/` | measured reference numbers: `cpu_baseline.txt`, `gpu_results.txt` |
 
 Use the prefix's venv and run from outside `python/`:
 
@@ -52,9 +52,10 @@ cmake -S FDTD/gpu -B ~/gpu-kernels -DGPU_BACKEND=HIP \
 cmake --build ~/gpu-kernels -j16 && ctest --test-dir ~/gpu-kernels
 ```
 
-`env/cuda_compile_check.sh` builds it in an `nvidia/cuda` container. The CUDA
-backend has been compiled this way, never run: `nvidia_runbook.md` covers
-running it on an NVIDIA card.
+`env/cuda_compile_check.sh` builds it in an `nvidia/cuda` container;
+`nvidia_runbook.md` covers building and running the full suite on NVIDIA
+hardware (verified on an RTX 5060 Ti, `sm_120`, CUDA 13.4; numbers in
+`baseline/gpu_results.txt`).
 
 ```bash
 B=~/opt/openEMS-gpu/build/openEMS-hip
@@ -229,7 +230,8 @@ equivalent; the core reaches 742 GB/s, 6.19 Gcell/s, 93 % of it. Launch
 shapes from 16x4 to 256x1 are within 1-2 % of each other there, and a
 thread marching through several x planes (keeping the x neighbour in
 registers) was slower (5.4-6.0 Gcell/s), so the arrays version is at its
-roofline. G15 moved the roofline instead, by moving fewer bytes:
+roofline. Compressed coefficients and fused stepping moved the roofline instead,
+by moving fewer bytes:
 
 **Compressed coefficients.** Most cells share their coefficients with many
 others (same material, same mesh steps), so the engine keeps per half step
@@ -365,9 +367,12 @@ plus the host time of the scatter). At `--verbose=2` it logs every chunk
 end: `GPU engine: chunk end at timestep 185: mirror D2H 52 bytes (volt 1
 gathered, curr 12 gathered) in 0.082 ms (device 0.014, host 0.068)`.
 
-Device extensions so far: the excitation (E and H, soft and hard, every
-signal type), the UPML, the lumped RLC (series RLC, parallel RLC with
-L) and the Mur ABC. openEMS adds a lumped RLC extension to every model with a lumped element
+Device extensions: excitation (E and H, soft and hard, every signal type),
+TFSF plane-wave excitation, UPML, lumped RLC (series RLC, parallel RLC with
+L), Mur ABC, local absorbing sheets (`AbsorbingBC`, `MUR_1ST` and
+`MUR_1ST_SA`), Lorentz/Drude (electric and magnetic ADE), conducting sheets,
+Debye dispersive materials, steady-state detection, and cylindrical /
+cylindrical multi-grid coordinates. openEMS adds a lumped RLC extension to every model with a lumped element
 (an `AddLumpedPort` too); a lumped R, C or parallel RC is folded into the
 operator coefficients and gives no entries, and then neither engine runs
 anything for it (the GPU engine creates no extension). With entries the
@@ -392,22 +397,17 @@ switched on at timestep 709`. 16 bytes per face value (two coefficients,
 two states), counted in the free-VRAM check.
 
 A Lorentz/Drude material and a conducting sheet (an order-2 Lorentz
-material without the pole term) run the CPU's voltage ADE: the pre hook
-updates `volt_ADE` (and `volt_Lor_ADE` in an order with a Lorentz pole)
-from the voltage before the core update, the apply hook subtracts
-`volt_ADE` of every order from the edge voltage, order by order. Every
-(order, component, cell) is one device element; the elements are grouped
-by edge, so one thread does an edge's subtractions in the CPU's order. At
-`--verbose=1`: `GPU engine: Drude/Lorentz Dispersive Material Extension: 2
-orders with the voltage ADE, 41274 values on 22482 edges, Lorentz pole term
-in 1 order`. 12 bytes per element plus 12 per edge (21 per element when
-some order has a pole term), counted in the free-VRAM check. Only the electric
-side exists: a Lorentz material with a magnetic dispersion (`mue_plasma`
-in any order, the CPU's current ADE) is refused at setup, `SetupFDTD`
-returns 4 with `Engine_GPU: Error: not supported by the GPU engine:
-Drude/Lorentz Dispersive Material Extension (mu-dispersive Lorentz/Drude
-material: the magnetic (current) ADE)`, and so is a Debye material
-(`... Debye Dispersive Material Extension (Debye)`).
+material without the pole term) run the CPU's voltage and current ADEs: the
+pre hook updates `volt_ADE` / `curr_ADE` (and `volt_Lor_ADE` / `curr_Lor_ADE`
+in an order with a Lorentz pole) from the field before the core update, and
+the apply hook subtracts the ADE state of every order from the edge field,
+order by order. Every (order, component, cell) is one device element; the
+elements are grouped by edge, so one thread does an edge's subtractions in the
+CPU's order. At `--verbose=1`: `GPU engine: Drude/Lorentz Dispersive Material
+Extension: 2 orders with the voltage ADE, 41274 values on 22482 edges, Lorentz
+pole term in 1 order` (and the matching current-ADE summary when magnetic
+dispersion is present). Debye materials (`Operator_Ext_DebyeMaterial`) run
+through their own device ADE extension (`Engine_GPU_Ext_Debye`).
 
 The UPML runs inside the core kernels: per slab value the kernel does the
 CPU's pre hook, the core update and the post hook in a row, keeping the
@@ -420,35 +420,36 @@ a 4-byte row index per cell, so a slab cell reads 4 bytes of index instead
 of 36 bytes of coefficients per half step. A graded PML has a few thousand
 distinct sets (4121 + 4920 for PML_8 on both 10-12 M-cell PCB models), so
 the UPML went from 96 to about 32 bytes per slab cell; on those models that
-raised the speed from 4.70 to 5.25 and from 4.44 to 5.00 Gcell/s (G14). The
+raised the split-core speed from 4.70 to 5.25 and from 4.44 to 5.00 Gcell/s. The
 total is counted in the free-VRAM check (`--verbose=1` logs it with the
 table sizes). This equals the CPU only while nothing runs
 between UPML's pre and post hooks, i.e. while the UPML extensions come
 first in the sorted extension list; `SetupFDTD` returns 4 otherwise
 (`the UPML runs inside the core update and must be the highest-priority
-extension, but X (priority P) comes before it`). Upstream's SteadyState
-(2e6) would, but it is refused anyway. `OPENEMS_GPU_FAULT=priority:P`
+extension, but X (priority P) comes before it`). SteadyState (priority 2e6)
+is read-only and exempted from that check. `OPENEMS_GPU_FAULT=priority:P`
 gives every other GPU extension priority P to exercise that check. Two
 PML faces that share a line (a box exactly one line wider than both PMLs,
 which also breaks the CPU engines) are refused at setup; a slab with no
 lines is skipped, as it does nothing on the CPU.
 
-Frequency-domain field dumps (dump types 10-15, the NF2FF box with
-`frequency=`) are `ProcessFieldsFD_GPU` objects. E and H dumps (types 10 and
-11) with no, node or cell interpolation accumulate on the device from the
-device fields, without the host mirror: one kernel per sample evaluates the
-dump's field the way `Engine_Interface_FDTD` does (in double, the CPU's
-operations in the CPU's order, edge lengths and the two-tap weights computed
-on the host), rounds it to float and keeps it in one of 8 slots; when the
-slots are full, a second kernel adds them to the `complex<float>`
-accumulators one sample after the other with phasors computed on the host
-with `ProcessFieldsFD`'s own expression. The result is the CPU's bit for bit,
-and the accumulators are read and written once per 8 samples. `PostProcess` copies them into `m_FD_Fields` and writes them with the unchanged
-`DumpFDData` (HDF5 or VTK). All six Cartesian FD dump types — E, H, J, D, B,
-and rot(H) — accumulate on the device (packing a 1-cell-halo material sub-box
-for J/D/B and primal node widths for rot(H)). Everything else takes the host
-path, plain `ProcessFieldsFD` on the mirror: cylindrical meshes, multi-GPU
-runs, a sub-sampled box or one with an optimal resolution, `OPENEMS_GPU_FD=host`
+Frequency-domain field dumps (dump types 10-15, including NF2FF boxes with
+`frequency=`) are `ProcessFieldsFD_GPU` objects. All six Cartesian FD dump
+types — E, H, J, D, B, and rot(H) — with no, node, or cell interpolation
+accumulate on the device from the device fields without the host mirror
+(packing a 1-cell-halo material sub-box for J/D/B and primal node widths for
+rot(H)): one kernel per sample evaluates the dump's field the way
+`Engine_Interface_FDTD` does (in double, the CPU's operations in the CPU's
+order, edge lengths and the two-tap weights computed on the host), rounds it
+to float and keeps it in one of 8 slots; when the slots are full, a second
+kernel adds them to the `complex<float>` accumulators one sample after the
+other with phasors computed on the host with `ProcessFieldsFD`'s own
+expression. The result is the CPU's bit for bit, and the accumulators are read
+and written once per 8 samples. `PostProcess` copies them into `m_FD_Fields`
+and writes them with the unchanged `DumpFDData` (HDF5 or VTK). Everything else
+takes the host path, plain `ProcessFieldsFD` on the mirror: cylindrical
+meshes, multi-GPU runs, a sub-sampled box or one with an optimal resolution,
+`OPENEMS_GPU_FD=host`
 (the default is `device`; anything else makes `SetupFDTD` return 4), and a dump
 whose device buffers do not fit in the free VRAM minus 256 MB (a warning on
 stderr; `OPENEMS_GPU_FAULT=fd-vram` makes every dump see no free memory). At
@@ -525,7 +526,7 @@ device FD dumps are still read back and written.
   30 s, its `not supported by the GPU engine` line naming the listed
   extension; a `broken` one must fail the same way on the GPU and the
   multithreaded engine before any engine exists (`Debye_Substrate.py`:
-  this CSXCAD rejects numpy floats in `SetDispersiveMaterialProperty`).
+  older CSXCAD builds reject `numpy.float64` in `SetDispersiveMaterialProperty`).
   About 75 s; Coaxial_Resonator's 400k timesteps take 35-40 s of it.
 
   ```bash
@@ -543,36 +544,29 @@ device FD dumps are still read back and written.
   checks against that library, and `OPENEMS_GPU_TEST_DEVICE=N` picks the
   card.
 
-- `test_engine_select.py` checks the selection and failure paths through the
-  Python binding, each in a child process: a CPU-only library
+- `test_engine_select.py` checks the selection, extension, and failure paths
+  through the Python binding, each in a child process: a CPU-only library
   (`--cpu-lib <ENABLE_GPU=OFF build dir>`, loaded with `LD_LIBRARY_PATH`)
-  raises ValueError; `python/Tests/PlaneWave_TFSF.py` on the GPU returns 4
-  and names the TFSF extension; a GPU run of `nf2ff_monopole_fd` with an
-  integer `gpu_device` shows the banner, stops cleanly at a device error
-  injected at timestep 200 and still writes its FD dumps; `pec_cavity` with `OPENEMS_GPU_FAULT=1` stops after
-  100 timesteps, its dumps open in another process (HDF5 locks files still
-  open for writing), and a second `Run` in the same interpreter completes;
-  `pml_box` with `OPENEMS_GPU_FAULT=priority:1000001` returns 4 (Python and
-  CLI) naming the excitation that outranks the UPML, while priority 1e6 (a
-  tie the sort resolves in the UPML's favour) and 999999 run and give the
-  probe values of a run without the hook; `python/Tests/Debye_Substrate.py`
-  on the GPU returns 4 and names the Debye extension; a Lorentz slab with a
-  magnetic dispersion (`mue_plasma` with `eps_plasma`, alone, and only in
-  the second of two orders) returns 4 (Python and CLI) naming the magnetic
-  ADE, while the electric-only slab runs; the interpreter survives all of
-  them. `coeff_env` runs `pml_box` through the CLI under the tuning
-  variables: `OPENEMS_GPU_COEFF` unset, `compressed` and `arrays`, and
-  `OPENEMS_GPU_CORE_LAUNCH=64x2`, each logged and all with identical
-  probes and dumps; an invalid launch shape is ignored with a note, and
+  raises `ValueError`; `python/Tests/Cylindrical_Cavity.py` and
+  `python/Tests/PlaneWave_TFSF.py` run on the GPU with no refusal; a GPU run
+  of `nf2ff_monopole_fd` with an integer `gpu_device` shows the banner, stops
+  cleanly at a device error injected at timestep 200 and still writes its FD
+  dumps; `pec_cavity` with `OPENEMS_GPU_FAULT=1` stops after 100 timesteps,
+  its dumps open in another process (HDF5 locks files still open for writing),
+  and a second `Run` in the same interpreter completes; `pml_box` with
+  `OPENEMS_GPU_FAULT=priority:1000001` returns 4 (Python and CLI) naming the
+  excitation that outranks the UPML, while priority 1e6 (a tie the sort
+  resolves in the UPML's favour) and 999999 run and give the probe values of a
+  run without the hook; `python/Tests/Debye_Substrate.py` (with a local float
+  shim for older CSXCAD builds that reject `numpy.float64`) runs on the GPU; a
+  Lorentz slab with magnetic dispersion (`mue_plasma` with `eps_plasma`,
+  alone, in a second order, and electric-only control) runs on the GPU (Python
+  and CLI) and matches `Engine_Multithread` bit-for-bit; the interpreter
+  survives all of them. `coeff_env` runs `pml_box` through the CLI under the
+  tuning variables: `OPENEMS_GPU_COEFF` unset, `compressed` and `arrays`, and
+  `OPENEMS_GPU_CORE_LAUNCH=64x2`, each logged and all with identical probes
+  and dumps; an invalid launch shape is ignored with a note, and
   `OPENEMS_GPU_COEFF=bogus` refuses the setup with exit 4.
-
-  `Debye_Substrate.py` cannot reach its first `Run()` on any engine with
-  the CSXCAD in these prefixes (0306a9f): it passes `numpy.float64` values
-  to `SetDispersiveMaterialProperty`, which tests `type(val)==float` and
-  then fails with `TypeError: object of type 'numpy.float64' has no len()`.
-  The `debye` check therefore replaces `CSPropDebyeMaterial`, in its child
-  only, by a subclass that hands that method plain floats; the script and
-  CSXCAD are unchanged.
 
   ```bash
   cd /tmp && ~/opt/openEMS-gpu/venv/bin/python $REPO/tests/gpu/test_engine_select.py \
@@ -661,8 +655,8 @@ device FD dumps are still read back and written.
 ## User-scale validation
 
 `test_user_scale.py` runs one large model with the multithreaded engine
-(reference) and the GPU engine through the `openEMS` executable and checks
-the plan's user-scale rung (G14):
+(reference) and the GPU engine through the `openEMS` executable and runs four
+user-scale checks:
 
 | Check | What passes |
 | --- | --- |
@@ -700,7 +694,7 @@ and the executable, so a GPU-side change only reruns the GPU.
 executable and `libopenEMS` (through `LD_LIBRARY_PATH`), so that
 reinstalling the prefix cannot disturb a reference run in progress.
 `--json FILE` appends the numbers of each model as one JSON line;
-`baseline/gpu_results.txt` holds the G14 measurements.
+`baseline/gpu_results.txt` holds the baseline measurements.
 
 ## compare.py
 
@@ -806,7 +800,7 @@ and each runs in well under 60 s on the CPU.
 | `mur_exc_face` | default | Mur face holding an excitation (start-TS gate) |
 | `late_start_dump` | default, pec | dumps and a probe with StartTime/StopTime (the footprint mirror's miss path); MUR walls, or PEC walls (`test_mirror.py` runs both) |
 | `nf2ff_monopole_fd` | f1, f51 | NF2FF box with FD recording, PEC mirror; Dmax and efficiency |
-| `fd_dumps` | device, host | FD dumps of every kind on a graded mesh: E/H with no, node and cell interpolation over the whole grid, a sub-box, a plane, a late start and a VTK file (the device path); J, rot(H), D, B, sub-sampled and optimal-resolution boxes (the host path) |
+| `fd_dumps` | device, host | FD dumps of every kind on a graded mesh: E, H, J, rot(H), D, and B with no, node, and cell interpolation over the whole grid, a sub-box, a plane, a late start, and a VTK file (the device path); sub-sampled and optimal-resolution boxes (the host path) |
 | `lossy_cavity` | default | PEC box of two lossy dielectrics, energy decay (the end-criteria model of `test_endcriteria.py`) |
 | `drude_box` | drude, lorentz, multi | Lorentz/Drude electric material (the voltage ADE without the sheet) on the MUR face line and inside a PML; `lorentz`: the pole term; `multi`: two materials, order lists that differ and overlap, an anisotropic one with inactive components, a source inside the block (ADE apply before the excitation) |
 
