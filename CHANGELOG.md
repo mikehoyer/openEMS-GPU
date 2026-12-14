@@ -87,33 +87,39 @@ number moved up and patch releases now have somewhere to go.
   the cost of performance — mainly useful for engine or code verification.
 - **GPU engine** (`--engine=gpu`, Python `engine='gpu'`), built with
   `-DENABLE_GPU=ON` for AMD (HIP) or NVIDIA (CUDA) GPUs. It reuses the CPU
-  operator and gives results bit-identical to the multi-threaded engine:
-  excitations, PML and Mur boundaries, lumped ports and RLC elements,
-  electric Drude/Lorentz materials, conducting sheets, the energy end
-  criteria, and all probes and dumps, with frequency-domain E/H dumps (NF2FF
-  boxes) accumulated on the GPU. `--gpu-device` (Python `gpu_device`) picks
-  the card by index or `pci:BB[:DD]`; the default `auto` skips cards that
-  drive a display. A model with an unsupported feature (TFSF, Debye, mu
-  dispersion, sinusoidal excitation, `AddAbsorbingBC`, cylindrical
-  coordinates) is refused at setup with error code 4, naming the feature; a
-  build without the GPU engine rejects `engine='gpu'` with `ValueError`.
-  The coefficients are kept on the GPU as per-cell indices into tables of
-  the distinct sets where that pays (most models, using 16-bit indices for
-  both core and UPML tables up to 65,536 rows), which cuts coefficient memory
-  by up to 90 %. Fused 2.5D X-marching E+H stepping with sparse dirty-H-cell
-  patch-up after `Apply2Voltages` further reduces core field traffic from 76
-  to 52 B/cell-step (+15–17 % on full 12 M-cell PML_8 simulations, up to
-  +49 % on PML-free grids), reaching 8.6 Gcell/s on `user_pcb_12M` and
-  9.5 Gcell/s on 12 M-cell `bench_box` on an RX 7900 XTX.
-  The environment variables `OPENEMS_GPU_MIRROR` (`footprint`/`full`),
-  `OPENEMS_GPU_FD` (`device`/`host`), `OPENEMS_GPU_COEFF`
-  (`auto`/`arrays`/`compressed`) and `OPENEMS_GPU_FUSED` (`auto`/`on`/`off`)
-  control the host mirror, the FD-dump path, the coefficient storage and
-  fused stepping, for diagnosis. The CUDA build (CUDA 12.8 or newer for
-  RTX 50xx, sm_120) was verified on an RTX 5060 Ti (CUDA 13.4, driver
-  595.80): every check of `tests/gpu/nvidia_runbook.md` passes, the model zoo
-  is bitwise identical to the multithreaded engine, and `user_pcb_12M` runs
-  at 3.1 Gcell/s with the sm_120 launch-table entry.
+  operator and gives results bit-identical to the multi-threaded engine across
+  Cartesian, cylindrical, and cylindrical multi-grid meshes: Gaussian, Dirac,
+  step, sinusoidal (steady-state detection), custom, and TFSF plane-wave
+  excitations; PML (UPML), Mur ABC, and local absorbing sheets
+  (`AddAbsorbingBC`, `MUR_1ST` and `MUR_1ST_SA`); lumped ports and lumped RLC
+  elements; Drude, Lorentz (electric and magnetic dispersion), Debye, and
+  conducting-sheet materials; the energy end criteria; and all probes and
+  dumps, with Cartesian frequency-domain E, H, J, D, B, and rot(H) dumps
+  (including NF2FF boxes) accumulated on the GPU. `--gpu-device` (Python
+  `gpu_device`) picks a single card by index, `pci:BB[:DD]`, or `auto`
+  (default: skips cards that drive a display), or accepts a comma-separated
+  list (e.g. `0,1`) or `all` for opt-in multi-GPU Cartesian x-slab domain
+  decomposition. Unsupported extensions or multi-GPU on a cylindrical mesh are
+  refused at setup with error code 4; a build without the GPU engine rejects
+  `engine='gpu'` with `ValueError`.
+  Core and UPML coefficients are compressed into per-cell indices into tables
+  of distinct sets (16-bit up to 65,536 rows), cutting coefficient memory by
+  up to 90 %. Cache-aware 2-step temporally blocked fused E+H stepping with
+  exact causal light-cone replay, auxiliary-stream UPML shell overlap on
+  short-z grids, and HIP/CUDA Graph capture (`OPENEMS_GPU_GRAPH`) reach
+  12.9 Gcell/s on `user_pcb_12M` and 12.7–14.4 Gcell/s on 12 M–48 M PML_8
+  grids on one RX 7900 XTX, scaling to 21.3 Gcell/s across 2× RX 7900 XTX on
+  48 M cells. Environment variables `OPENEMS_GPU_MIRROR`, `OPENEMS_GPU_FD`,
+  `OPENEMS_GPU_COEFF`, `OPENEMS_GPU_FUSED`, `OPENEMS_GPU_GRAPH`,
+  `OPENEMS_GPU_SHELL_OVERLAP`, and `OPENEMS_GPU_CORE_LAUNCH` control mirror,
+  FD-dump, storage, stepping, graph, overlap, and launch modes. The CUDA
+  backend (`sm_120` launch-table entry, CUDA 12.8+) was verified on an
+  RTX 5060 Ti (CUDA 13.4) and audited for CUDA/HIP parity.
+- **Parallelized CPU operator setup** across threads (`Init_EC`,
+  `CalcTimestep`, `Calc_ECOperatorPos`, UPML, `ConductingSheet`, `Lorentz`,
+  `Debye`, and hash-table operator compression in `Operator_SSE_Compressed`),
+  accelerating 12 M-cell model setup by ~3.7–4.6× with bitwise-identical
+  operator coefficients.
 - **`OPENEMS_ENGINE` and `OPENEMS_GPU_DEVICE` environment variables**, the
   defaults of `--engine` and `--gpu-device`, so an unmodified script runs on
   another engine: `OPENEMS_ENGINE=gpu python3 script.py`. An explicit option
