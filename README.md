@@ -167,19 +167,81 @@ with error code 4 and no silent CPU fallback. With the engine taken from
 `Run()` returns 4 as any setup error does. `engine='gpu'` on a build without
 the GPU engine raises `ValueError`.
 
-Speed: on an AMD Radeon RX 7900 XTX (`gfx1100`, ROCm 7.2.4) with 2-step
-temporally blocked fused E+H stepping (`OPENEMS_GPU_FUSED=auto`):
+#### Benchmarks
 
-- 12.1 M-cell two-layer PCB (`tests/gpu/models/user_pcb_12M.py`: PML_8,
-  conducting-sheet copper, lumped/MSL ports, lumped RLC, 5-frequency NF2FF):
-  **12.9 Gcell/s** (~50× the multi-threaded engine on a 24-core Threadripper
-  3960X; CPU operator setup accelerated ~4.6× to ~3.2 s).
-- 12 M–48 M-cell PML_8 grids: **12.7–14.4 Gcell/s** on 1× RX 7900 XTX, scaling
-  to **21.3 Gcell/s** on 2× RX 7900 XTX (`--gpu-device=0,1`, 48 M cells, 2-step
-  fused multi-GPU even over host-staged PCIe; ~48 GiB combined VRAM).
-- On an NVIDIA RTX 5060 Ti (`sm_120`, CUDA 13.4): `user_pcb_12M` runs at
-  3.1+ Gcell/s in 0.77 GB VRAM (`tests/gpu/baseline/gpu_results.txt`), with
-  CUDA Graph capture enabled automatically (`OPENEMS_GPU_GRAPH=auto`).
+All GPU results below are bitwise identical (`0` bit difference) to the
+multi-threaded CPU engine (`Engine_Multithread`) across all 32 regression
+cases, 20/20 Python tests, and 100,000-step long-run checks. Throughput is
+openEMS's reported time-loop speed (`cells × steps / loop_s`, including probes
+and frequency-domain dumps). Full raw logs and microbenchmarks are recorded in
+`tests/gpu/baseline/gpu_results.txt` and `tests/gpu/baseline/cpu_baseline.txt`.
+
+**Test hardware:**
+- **CPU:** AMD Ryzen Threadripper 3960X (24 cores / 48 threads, 125 GiB RAM), multi-threaded engine (24 threads)
+- **AMD GPU:** 2× AMD Radeon RX 7900 XTX (`gfx1100`, 24 GiB VRAM, 960 GB/s peak, 96 MiB Infinity Cache), HIP / ROCm 7.2.4
+- **NVIDIA GPU:** NVIDIA GeForce RTX 5060 Ti 16 GB (`sm_120`, 448 GB/s peak), CUDA 13.4
+
+##### 1. GPU vs. CPU (12 M-cell end-to-end models)
+
+- **`user_pcb_12M`** (`tests/gpu/models/user_pcb_12M.py`, `389×309×101` = 12.14 M cells): PML\_8, conducting-sheet copper (2-order Lorentz ADE), 2 MSL ports + 1 lumped port, lumped RLC elements, and a 5-frequency NF2FF box (12 device FD dumps).
+- **`bench_box 12M`** (`tests/gpu/models/bench_box.py`, `251×251×191` = 12.03 M cells): uniform 1 mm mesh, PML\_8 on all six faces, lumped port + PEC dipole + dielectric slab.
+
+| Model | Engine / Stage | Throughput | VRAM (total) | Speedup vs. 24T CPU |
+|---|---|---:|---:|---:|
+| `user_pcb_12M` | CPU multithreaded (24T Threadripper 3960X) | 0.25 Gcell/s | — | 1.0× |
+| `user_pcb_12M` | RTX 5060 Ti (CUDA 13.4, split compressed core)\* | 3.09 Gcell/s | 772 MB | 12.4× |
+| `user_pcb_12M` | RX 7900 XTX (HIP, split compressed core) | 7.51 Gcell/s | 869 MB | 30.1× |
+| `user_pcb_12M` | RX 7900 XTX (HIP, 1-step fused E+H) | 8.61 Gcell/s | 1,190 MB | 34.5× |
+| `user_pcb_12M` | **RX 7900 XTX (HIP, 2-step fused + shell overlap, default)** | **12.95 Gcell/s** | **1,284 MB** | **52.0×** |
+| `bench_box 12M` | CPU multithreaded (24T Threadripper 3960X) | 0.21 Gcell/s | — | 1.0× |
+| `bench_box 12M` | RTX 5060 Ti (CUDA 13.4, split compressed core)\* | 3.71 Gcell/s | — | 18.0× |
+| `bench_box 12M` | RX 7900 XTX (HIP, split compressed core) | 8.27 Gcell/s | — | 40.3× |
+| `bench_box 12M` | RX 7900 XTX (HIP, 1-step fused E+H) | 9.50 Gcell/s | — | 46.2× |
+| `bench_box 12M` | **RX 7900 XTX (HIP, 2-step fused, default)** | **12.81 Gcell/s** | — | **62.3×** |
+
+*\*Measured on the split compressed core prior to fused E+H stepping and CUDA Graph capture (`OPENEMS_GPU_GRAPH=auto`); `bench_box 12M` with a 101-frequency NF2FF box runs at **12.15 Gcell/s** on RX 7900 XTX (5.1% FD overhead).*
+
+##### 2. Head-to-head vs. upstream `thliebig/openEMS` GPU engine
+
+Measured on the same AMD Radeon RX 7900 XTX (`gfx1100`, ROCm 7.2.4, Release
+build) using identical XML models against upstream `thliebig/openEMS` `master`
+(`6890c3a`):
+
+| Benchmark | Cells | Steps | This repo (`FDTD/gpu/`) | Upstream `master` (`6890c3a`) | Loop speedup |
+|---|---:|---:|---:|---:|---:|
+| `user_pcb_12M` (FD + CondSheet) | 12.1 M | 10,000 | **12.59 Gcell/s**\*\* | 6.77 Gcell/s | **1.86×** |
+| `pml8_12M` (`251×251×191`) | 12.0 M | 5,000 | **12.92 Gcell/s** | 9.37 Gcell/s | **1.38×** |
+| `pec_12M` (`251×251×191`) | 12.0 M | 5,000 | **21.94 Gcell/s** | 16.04 Gcell/s | **1.37×** |
+| `pml8_1M` (`101×101×101`) | 1.03 M | 10,000 | **10.47 Gcell/s** | 6.74 Gcell/s | **1.55×** |
+| `tfsf_2.2M` (oblique plane wave) | 2.25 M | 4,000 | **11.76 Gcell/s** | 7.16 Gcell/s | **1.64×** |
+| `debye_2.2M` (2-pole Debye) | 2.25 M | 4,000 | **11.41 Gcell/s** | 8.38 Gcell/s | **1.36×** |
+| `steady_2.2M` (sinusoidal) | 2.25 M | 1,053 | **12.02 Gcell/s** | 7.62 Gcell/s | **1.58×** |
+
+*\*\*Measured before UPML shell overlap, which further raised `user_pcb_12M` to **12.95 Gcell/s**.*
+
+##### 3. Multi-GPU scaling (`1×` vs. `2×` RX 7900 XTX)
+
+Opt-in Cartesian x-slab domain decomposition (`--gpu-device=0,1`) on `PML_8`
+grids with host-staged PCIe halo exchange (~48 GiB combined VRAM):
+
+| Grid (`PML_8`) | Cells | 1-GPU split | 1-GPU auto (2-step fused) | 2-GPU auto (2-step fused) | Scaling vs. 1-GPU auto |
+|---|---:|---:|---:|---:|---:|
+| `240×240×208` | 12.0 M | 8.17 Gcell/s | 12.62 Gcell/s | **15.58 Gcell/s** | **1.23×** (1.91× vs. split) |
+| `300×300×268` | 24.1 M | 8.32 Gcell/s | 14.30 Gcell/s | **18.74 Gcell/s** | **1.31×** (2.25× vs. split) |
+| `380×380×332` | 48.0 M | 8.63 Gcell/s | 14.36 Gcell/s | **21.32 Gcell/s** | **1.49×** (2.47× vs. split) |
+
+##### 4. CPU operator setup & cache-aware mode selection
+
+- **Multithreaded operator setup** (parallel `Init_EC`, `CalcTimestep`,
+  `Calc_ECOperatorPos`, UPML/dispersive setup, and hash-table coefficient
+  compression on Threadripper 3960X):
+  - `pml8_12M` (12.0 M cells): `18.9 s` → **`5.13 s`** (**3.7×** faster)
+  - `user_pcb_12M` (12.1 M cells): `~15 s` → **`3.24 s`** (**4.6×** faster)
+- **Cache-aware `OPENEMS_GPU_FUSED=auto`:** queries GPU LLC / Infinity Cache
+  size so cache-resident grids stay in low-launch-overhead split mode
+  (`pml8_0.2M`: 2.32 → **4.17 Gcell/s**, `pml8_1M`: 8.83 → **9.94 Gcell/s**,
+  `pml8_2.2M`: 10.28 → **13.43 Gcell/s**) while larger grids switch to 2-step
+  temporally blocked fused stepping automatically.
 
 `tests/gpu/README.md` covers the GPU tests, the comparison harness against the
 CPU engines and the remaining environment variables (`OPENEMS_GPU_MIRROR`,
