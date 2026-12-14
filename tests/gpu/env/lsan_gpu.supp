@@ -1,0 +1,12 @@
+# LeakSanitizer suppressions for tests/gpu/env/asan_check.sh.
+#
+# The ROCm runtime keeps process-lifetime allocations it never frees.
+leak:libhsa-runtime64.so
+leak:libamdhip64.so
+# Upstream, every engine: ProcessFields never deletes its HDF5_File_Writer
+# (Common/processfields.cpp, InitProcess), one per HDF5 dump.
+leak:ProcessFields::InitProcess
+# Upstream, every engine: VTK_File_Writer::WriteXML hands a fresh
+# vtkZLibDataCompressor::New() to SetCompressor, which takes its own
+# reference, so one compressor leaks per VTK file written.
+leak:VTK_File_Writer::WriteXML

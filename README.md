@@ -16,6 +16,8 @@ and is used together with [CSXCAD](https://github.com/thliebig/CSXCAD) for geome
 - 3-D FDTD solver for electromagnetic wave propagation
 - Cartesian and cylindrical (including multi-grid) coordinate systems
 - SIMD-accelerated engines (SSE2, multi-threaded)
+- Optional GPU engine (HIP for AMD, CUDA for NVIDIA), bitwise identical to the
+  multi-threaded engine on the features it supports
 - Uniaxial PML and Mur ABC absorbing boundary conditions
 - Total-field / scattered-field (TFSF) excitation
 - Lumped RLC elements
@@ -108,6 +110,72 @@ python3 -c "import CSXCAD; print(CSXCAD.__version__)"
 python3 -c "import openEMS; print(openEMS.__version__)"
 ```
 
+### GPU engine (optional)
+
+The GPU engine (`FDTD/gpu/`) runs the time loop on one AMD (HIP) or NVIDIA
+(CUDA) GPU. It reuses the CPU operator, so a run gives the same numbers as the
+multi-threaded engine, bit for bit, on every model it accepts. It needs CMake
+≥ 3.21 and ROCm or the CUDA toolkit; nothing changes when it is off (the
+default).
+
+```bash
+cmake .. -DENABLE_GPU=ON -DGPU_BACKEND=HIP \
+  -DCMAKE_HIP_COMPILER=/opt/rocm/lib/llvm/bin/clang++ -DCMAKE_HIP_ARCHITECTURES=gfx1100
+cmake .. -DENABLE_GPU=ON -DGPU_BACKEND=CUDA -DCMAKE_CUDA_ARCHITECTURES=120
+```
+
+CUDA needs 12.8 or newer for `120` (RTX 50xx). `FDTD/gpu` also builds as a
+project of its own: the kernel library, its unit tests and a benchmark,
+without CSXCAD, boost, HDF5 or VTK. Use it to check a GPU toolchain and card
+before the full build:
+
+```bash
+cmake -S FDTD/gpu -B build-gpu -DGPU_BACKEND=CUDA -DCMAKE_CUDA_ARCHITECTURES=120
+cmake --build build-gpu -j && ctest --test-dir build-gpu
+```
+
+`tests/gpu/nvidia_runbook.md` takes an NVIDIA machine from sources to the
+bitwise comparison against the CPU engines.
+
+Selecting it:
+
+| | |
+|---|---|
+| command line | `openEMS model.xml --engine=gpu --gpu-device=1` |
+| Python | `FDTD.Run(sim_path, engine='gpu', gpu_device=1)` |
+| environment | `OPENEMS_ENGINE=gpu python3 my_script.py` — the default engine for every run that does not choose one; `OPENEMS_GPU_DEVICE` likewise for the device |
+
+`--gpu-device` takes an index, `pci:BB[:DD]` or `auto` (default: the first GPU
+that drives no display). The log line `Create FDTD engine (GPU: ...)` names
+the device that ran.
+
+Supported: cartesian meshes, Gaussian, Dirac, step and custom excitations
+(not TFSF plane waves), PML (UPML) and Mur boundaries, lumped ports and lumped RLC elements, Drude/Lorentz materials with
+electric dispersion, conducting sheets, and every probe and field dump
+(frequency-domain E/H dumps, e.g. NF2FF boxes, accumulate on the GPU). Not
+supported: TFSF, Debye materials, magnetic (mu) dispersion, sinusoidal
+excitation (its steady-state detection), local absorbing sheets (`AddAbsorbingBC`) and cylindrical
+coordinates. Such a model is refused at setup with `not supported by the GPU
+engine: ...` and setup error code 4; there is no silent fallback to the CPU.
+With the engine taken from `OPENEMS_ENGINE`, a Python script then exits with
+code 4, since it did not ask for the GPU itself; `engine='gpu'` passed to
+`Run()` returns 4 as any setup error does. `engine='gpu'` on a build without
+the GPU engine raises `ValueError`.
+
+Speed: on an AMD Radeon RX 7900 XTX (`gfx1100`, ROCm 7.2.4), the 12.1 M-cell
+two-layer PCB model (`tests/gpu/models/user_pcb_12M.py`: PML_8, conducting-sheet
+copper, lumped and MSL ports, lumped RLC, 5-frequency NF2FF box) runs at
+8.6 Gcell/s (~34× the multi-threaded engine on a 24-core Threadripper 3960X) in
+1.19 GB of total card VRAM; the 12 M-cell `bench_box` runs at 9.5 Gcell/s
+(9.4 Gcell/s with a 5-frequency NF2FF box). On an NVIDIA RTX 5060 Ti (`sm_120`,
+CUDA 13.4), `user_pcb_12M` runs at 3.1 Gcell/s in 0.77 GB of card VRAM
+(`tests/gpu/baseline/gpu_results.txt`).
+
+`tests/gpu/README.md` covers the GPU tests, the comparison harness against the
+CPU engines and the remaining environment variables (`OPENEMS_GPU_MIRROR`,
+`OPENEMS_GPU_FD`, `OPENEMS_GPU_COEFF`, `OPENEMS_GPU_FUSED`,
+`OPENEMS_GPU_CORE_LAUNCH`).
+
 ---
 
 ## Getting Started
@@ -144,6 +212,14 @@ It reports PASS/FAIL per test and exits non-zero on failure. See
 **Python unit tests:**
 ```bash
 python3 -m unittest discover -s python/Tests -p "test_*.py" -v
+```
+
+**GPU engine:** the Python suite on the GPU, with the scripts unmodified
+(`tests/gpu/expected_fail.txt` lists the ones it refuses), and the bitwise
+comparison against the multi-threaded engine:
+```bash
+tests/gpu/run_python_suite_gpu.sh --gpu-device 1
+python3 tests/gpu/compare.py --cmp gpu --gpu-device 1 --all
 ```
 
 ---

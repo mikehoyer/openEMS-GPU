@@ -115,10 +115,21 @@ The full-simulation tests themselves have only ever been run on Linux, though --
 CI runs `test_*.py` everywhere but no simulation, so expect to adjust a
 tolerance when you first run them on Windows or macOS.
 
-## No engine selection
+## Engine selection
 
-The Octave suite can sweep a test over all four FDTD engines; this one cannot,
-because every script here passes its own options to `FDTD.Run` and the
-`openEMS` extension type cannot be patched from the outside. Checking that the
-engines agree is `TESTSUITE/enginetests/engine_compare`'s job anyway, and it is
-not specific to the language bindings.
+The scripts here do not choose an engine, so they run on the default one. The
+`OPENEMS_ENGINE` environment variable replaces that default for every
+`FDTD.Run` that does not pass `engine` itself, which runs the whole suite on
+another engine unmodified:
+
+```bash
+OPENEMS_ENGINE=basic python3 run_testsuite.py
+OPENEMS_ENGINE=gpu OPENEMS_GPU_DEVICE=1 python3 run_testsuite.py   # a -DENABLE_GPU=ON build
+```
+
+A script whose model the chosen engine refuses then exits with the setup error
+code (4 for a feature the GPU engine does not support) instead of carrying on
+without results. `tests/gpu/run_python_suite_gpu.sh` runs the suite on the GPU
+and checks the scripts listed in `tests/gpu/expected_fail.txt` fail that way.
+Checking that the engines agree is `TESTSUITE/enginetests/engine_compare`'s
+and `tests/gpu/compare.py`'s job, not this suite's.

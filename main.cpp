@@ -15,6 +15,7 @@
 *	along with this program.  If not, see <http://www.gnu.org/licenses/>.
 */
 
+#include <exception>
 #include <iostream>
 #include <fstream>
 #include <sstream>
@@ -41,7 +42,15 @@ int main(int argc, const char* argv[])
 		return -1;
 	}
 
-	g_settings.parseCommandLineArguments(argc, argv);
+	try
+	{
+		g_settings.parseCommandLineArguments(argc, argv);
+	}
+	catch (std::exception& e) // a bad option, or --engine=gpu on a build without it
+	{
+		cerr << "openEMS: Error: " << e.what() << endl;
+		return 2;
+	}
 
 	int EC = FDTD.ParseFDTDSetup(argv[1]);
 	if (!EC) {

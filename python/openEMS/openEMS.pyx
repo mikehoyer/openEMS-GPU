@@ -26,6 +26,37 @@ from pathlib import Path
 
 from CSXCAD.Utilities import GetMultiDirs
 
+def _library_options(arguments):
+    """ The option strings (without the leading dashes) that Run() passes to
+    the library for its keyword arguments, e.g. gpu_device=1 -> 'gpu-device=1'. """
+    allOptions = []
+    integerOptions = ["verbose", "numthreads", "gpu-device"]
+
+    for key, val in arguments.items():
+        key = key.replace("_", "-")
+        key = key.replace("setup-only", "no-simulation")
+
+        # Using 1/0 instead of True/False is tolerated, but only
+        # if the option is not an integer (which is ambiguous)
+        if key.lower() not in integerOptions:
+            if val == 1:
+                val = True
+            elif val == 0:
+                val = False
+
+        if val is True:
+            # "True" boolean options are implicit
+            opt = "%s" % key
+        elif val is False:
+            # "False" boolean options are ignored
+            opt = ""
+        elif (val is not True) and (val is not False):
+            # integer and string options are explicit
+            opt = "%s=%s" % (key, val)
+
+        allOptions.append(opt)
+    return allOptions
+
 cdef class openEMS:
     """ openEMS
 
@@ -583,35 +614,17 @@ cdef class openEMS:
                 grid.AddLine(n, hint[n])
 
     def _SetLibraryArguments(self, arguments):
-        allOptions = []
-        integerOptions = ["verbose", "numthreads"]
-
-        for key, val in arguments.items():
-            key = key.replace("_", "-")
-            key = key.replace("setup-only", "no-simulation")
-
-            # Using 1/0 instead of True/False is tolerated, but only
-            # if the option is not an integer (which is ambiguous)
-            if key.lower() not in integerOptions:
-                if val == 1:
-                    val = True
-                elif val == 0:
-                    val = False
-
-            if val is True:
-                # "True" boolean options are implicit
-                opt = "%s" % key
-            elif val is False:
-                # "False" boolean options are ignored
-                opt = ""
-            elif (val is not True) and (val is not False):
-                # integer and string options are explicit
-                opt = "%s=%s" % (key, val)
-
-            allOptions.append(opt.encode("UTF-8"))
-
+        allOptions = [opt.encode("UTF-8") for opt in _library_options(arguments)]
         cdef vector[string] allOptionsBuffer = allOptions
         self.thisptr.SetLibraryArguments(allOptionsBuffer)
+
+    @staticmethod
+    def _engine_from_env(arguments):
+        """ The OPENEMS_ENGINE value Run() falls back to, or None when the
+        arguments choose the engine themselves or the variable is unset. """
+        if any(key.lower().replace("_", "-") == "engine" for key in arguments):
+            return None
+        return os.environ.get("OPENEMS_ENGINE") or None
 
     def _cleanup_sim_path(self, sim_path, verbose=False):
         # Whitelist of plain glob patterns — always deleted when matched.
@@ -662,6 +675,11 @@ cdef class openEMS:
 
         * verbose (int) -- set the openEMS verbosity level 0..3
         * numThreads (int) -- set the number of threads (default 0 --> max)
+        * engine (str) -- 'fastest' (default, the multithreaded CPU engine),
+          'basic', 'sse', 'sse-compressed', 'multithreaded', or 'gpu' (needs a
+          build with -DENABLE_GPU=ON, otherwise ValueError is raised)
+        * gpu_device (int or str) -- GPU for engine='gpu': an index,
+          'pci:BB[:DD]', or 'auto' (default, the first GPU driving no display)
         * disable_dumps (bool) -- disable all field dumps for faster simulation
         * debug_material (bool) - dump material distribution to a vtk file for
           debugging.
@@ -675,6 +693,13 @@ cdef class openEMS:
           for debugging
         * nativeFieldDumps (bool) - dump all fields using the native field
           components
+
+        The environment variables OPENEMS_ENGINE and OPENEMS_GPU_DEVICE replace
+        the defaults of engine and gpu_device, so an unmodified script can run
+        on the GPU (``OPENEMS_ENGINE=gpu python3 script.py``). A model that the
+        engine taken from OPENEMS_ENGINE refuses at setup ends the script with
+        the setup error code (``sys.exit``), since the script did not ask for
+        that engine; an engine passed as a keyword returns the code as before.
         """
         # a relative sim_path would be resolved against itself after the chdir below
         sim_path = os.path.abspath(sim_path)
@@ -695,6 +720,15 @@ cdef class openEMS:
             EC = self.thisptr.SetupFDTD()
         if EC!=0:
             print('Run: Setup failed, error code: {}'.format(EC))
+            engine_env = self._engine_from_env(kw)
+            if engine_env is not None:
+                # The engine came from the environment, so the script did not
+                # choose it and cannot be expected to handle its refusal; going
+                # on would post-process results that were never computed.
+                print('Run: OPENEMS_ENGINE={} could not run this model, exiting '
+                      'with code {} (unset OPENEMS_ENGINE to use the default '
+                      'engine)'.format(engine_env, EC), flush=True)
+                sys.exit(EC)
         if setup_only or EC!=0:
             return EC
         with nogil:

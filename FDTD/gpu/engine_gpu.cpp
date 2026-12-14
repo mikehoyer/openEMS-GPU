@@ -1,0 +1,1421 @@
+/*
+*	Copyright (C) 2026 openEMS-GPU contributors
+*
+*	This program is free software: you can redistribute it and/or modify
+*	it under the terms of the GNU General Public License as published by
+*	the Free Software Foundation, either version 3 of the License, or
+*	(at your option) any later version.
+*
+*	This program is distributed in the hope that it will be useful,
+*	but WITHOUT ANY WARRANTY; without even the implied warranty of
+*	MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+*	GNU General Public License for more details.
+*
+*	You should have received a copy of the GNU General Public License
+*	along with this program.  If not, see <http://www.gnu.org/licenses/>.
+*/
+
+#include "engine_gpu.h"
+#include "engine_gpu_ext_excitation.h"
+#include "engine_gpu_ext_upml.h"
+#include "engine_gpu_ext_lumpedrlc.h"
+#include "engine_gpu_ext_mur.h"
+#include "engine_gpu_ext_dispersive.h"
+#include "gpu_device_select.h"
+
+#include "FDTD/extensions/operator_extension.h"
+#include "FDTD/extensions/operator_ext_excitation.h"
+#include "FDTD/extensions/operator_ext_upml.h"
+#include "FDTD/extensions/operator_ext_lumpedRLC.h"
+#include "FDTD/extensions/operator_ext_mur_abc.h"
+#include "FDTD/extensions/operator_ext_lorentzmaterial.h"
+#include "FDTD/extensions/operator_ext_conductingsheet.h"
+#include "FDTD/extensions/operator_ext_debyematerial.h"
+#include "FDTD/extensions/operator_ext_tfsf.h"
+#include "FDTD/extensions/operator_ext_steadystate.h"
+#include "FDTD/extensions/operator_ext_absorbing_bc.h"
+#include "FDTD/extensions/operator_ext_cylinder.h"
+#include "tools/global.h"
+#include "tools/denormal.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cstdlib>
+#include <cstring>
+#include <exception>
+#include <iomanip>
+#include <iostream>
+#include <limits>
+#include <sstream>
+
+using std::cout;
+using std::cerr;
+using std::endl;
+
+namespace
+{
+// Device memory the engine leaves free for the runtime and other users.
+const size_t GPU_VRAM_RESERVE = Engine_GPU::VRAMReserve();
+
+std::string gib(size_t bytes)
+{
+	std::ostringstream s;
+	s << std::fixed << std::setprecision(2) << bytes / 1073741824.0 << " GiB";
+	return s.str();
+}
+
+double seconds_since(std::chrono::steady_clock::time_point t0)
+{
+	return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+}
+}
+
+void Engine_GPU_Extension::SetEngine(Engine* eng)
+{
+	Engine_Extension::SetEngine(eng);
+	m_Eng_GPU = dynamic_cast<Engine_GPU*>(eng);
+}
+
+Engine_GPU::ExtSupport Engine_GPU::ClassifyExtension(const Operator_Extension* ext, std::string& tag)
+{
+	// Order matters where classes derive from each other: the conducting
+	// sheet is a Lorentz material; Debye is a dispersive material but not a
+	// Lorentz one.
+	if (dynamic_cast<const Operator_Ext_Excitation*>(ext))
+	{
+		tag = "excitation";
+		return EXT_SUPPORTED;
+	}
+	if (dynamic_cast<const Operator_Ext_UPML*>(ext))
+	{
+		tag = "UPML";
+		return EXT_SUPPORTED;
+	}
+	if (const Operator_Ext_LumpedRLC* rlc = dynamic_cast<const Operator_Ext_LumpedRLC*>(ext))
+	{
+		// Every model with a lumped element has one; without series or
+		// parallel-with-L entries it does nothing on any engine, and the GPU
+		// engine creates no extension for it (InitExtensions).
+		tag = Engine_GPU_Ext_LumpedRLC::Count(rlc) ? "lumped RLC" : "lumped RLC, no entries";
+		return EXT_SUPPORTED;
+	}
+	if (dynamic_cast<const Operator_Ext_Mur_ABC*>(ext))
+	{
+		tag = "Mur ABC";
+		return EXT_SUPPORTED;
+	}
+	if (const Operator_Ext_LorentzMaterial* lor = dynamic_cast<const Operator_Ext_LorentzMaterial*>(ext))
+	{
+		// Only the electric (voltage) ADE runs on the device; a material
+		// with a magnetic dispersion (mue_plasma) needs the current ADE.
+		if (Engine_GPU_Ext_Dispersive::HasCurrentADE(lor))
+		{
+			tag = "mu-dispersive Lorentz/Drude material: the magnetic (current) ADE";
+			return EXT_UNSUPPORTED;
+		}
+		tag = dynamic_cast<const Operator_Ext_ConductingSheet*>(ext) ? "conducting sheet" : "Lorentz/Drude";
+		return EXT_SUPPORTED;
+	}
+	if (dynamic_cast<const Operator_Ext_TFSF*>(ext))
+		tag = "TFSF";
+	else if (dynamic_cast<const Operator_Ext_DebyeMaterial*>(ext))
+		tag = "Debye";
+	else if (dynamic_cast<const Operator_Ext_SteadyState*>(ext))
+		tag = "steady state";
+	else if (dynamic_cast<const Operator_Ext_Absorbing_BC*>(ext))
+		tag = "AbsorbingBC";
+	else if (dynamic_cast<const Operator_Ext_Cylinder*>(ext))
+		tag = "cylindrical coordinates";
+	else
+		tag = "unknown";
+	return EXT_UNSUPPORTED;
+}
+
+Engine_GPU* Engine_GPU::New(const Operator_GPU* op)
+{
+	Engine_GPU* e = NULL;
+	try
+	{
+		// Reject an unsupported model before anything is allocated.
+		std::vector<std::string> unsupported;
+		for (size_t n = 0; n < op->GetNumberOfExtentions(); ++n)
+		{
+			const Operator_Extension* ext = op->GetExtension(n);
+			std::string tag;
+			if (ClassifyExtension(ext, tag) == EXT_UNSUPPORTED)
+				unsupported.push_back(ext->GetExtensionName() + " (" + tag + ")");
+		}
+		if (!unsupported.empty())
+		{
+			cerr << "Engine_GPU: Error: not supported by the GPU engine: ";
+			for (size_t n = 0; n < unsupported.size(); ++n)
+				cerr << (n ? ", " : "") << unsupported[n];
+			cerr << "; run this model with a CPU engine (--engine=multithreaded)" << endl;
+			return NULL;
+		}
+
+		gpu_status_clear();	// a failure of an earlier run in this process
+		e = new Engine_GPU(op);
+		std::string err;
+		if (!e->Setup(err))
+		{
+			cerr << "Engine_GPU: Error: " << err << endl;
+			delete e;
+			return NULL;
+		}
+		return e;
+	}
+	catch (std::exception& ex)
+	{
+		cerr << "Engine_GPU: Error: " << ex.what() << endl;
+	}
+	catch (...)
+	{
+		cerr << "Engine_GPU: Error: unknown exception during setup" << endl;
+	}
+	delete e;
+	return NULL;
+}
+
+Engine_GPU::Engine_GPU(const Operator_GPU* op) : Engine(op)
+{
+	m_type = UNKNOWN;
+	m_Op_GPU = op;
+	// The processing runs on this thread and reads the fields in float and
+	// double as on the CPU engines, whose constructors set FTZ/DAZ here
+	// (Engine_sse); so must this one, or host results differ from theirs
+	// wherever a value gets subnormal.
+	Denormal::Disable();
+	m_grid.nx = numLines[0];
+	m_grid.ny = numLines[1];
+	m_grid.nz = numLines[2];
+	m_grid.nzp = gpu_core_padded_nz(numLines[2]);
+	m_device = -1;
+	m_stream = 0;
+	m_stream_valid = false;
+	d_volt = NULL;
+	d_curr = NULL;
+	d_volt_alt = NULL;
+	d_curr_alt = NULL;
+	for (int k = 0; k < 4; ++k)
+		d_coeff[k] = NULL;
+	for (int h = 0; h < 2; ++h)
+	{
+		d_cidx[h] = NULL;
+		d_ctab[h] = NULL;
+		m_coeff_distinct[h] = 0;
+	}
+	m_coeff = gpu_core_coeff();
+	m_coeff_mode = COEFF_AUTO;
+	m_fused_mode = FUSED_AUTO;
+	m_fused = false;
+	m_dirty_in_upml = false;
+	m_upml_vp = 0;
+	m_upml_cp = 0;
+	m_dirty_curr = NULL;
+	m_energy = NULL;
+	m_upml = NULL;
+	m_last_energy[0] = m_last_energy[1] = 0;
+	m_device_bytes = 0;
+	m_upload_s = 0;
+	m_failed = false;
+	m_mirror = MIRROR_FOOTPRINT;
+	m_fd_mode = FD_DEVICE;
+	for (int f = 0; f < 2; ++f)
+	{
+		m_mf[f].whole = false;
+		m_mf[f].valid_ts = -1;
+	}
+	m_gather = NULL;
+	m_mirror_ev[0] = m_mirror_ev[1] = NULL;
+	m_chunk_bytes = 0;
+	memset(&m_mstats, 0, sizeof(m_mstats));
+	m_miss_warned = false;
+	m_mstats_printed = false;
+	m_fault_ts = -1;
+	m_fault_energy = false;
+	m_fault_fd_vram = false;
+	m_fault_priority = false;
+	m_fault_priority_value = 0;
+}
+
+Engine_GPU::~Engine_GPU()
+{
+	// ~Engine() runs only Engine::Reset(), not this class's.
+	PrintMirrorStats();
+	FreeDevice();
+}
+
+void Engine_GPU::Reset()
+{
+	PrintMirrorStats();
+	FreeDevice();
+	for (int f = 0; f < 2; ++f)
+	{
+		std::vector<unsigned long long>().swap(m_mf[f].bits);
+		std::vector<unsigned int>().swap(m_mf[f].list);
+		std::vector<unsigned int>().swap(m_mf[f].fresh);
+		m_mf[f].whole = false;
+		m_mf[f].valid_ts = -1;
+	}
+	m_last_energy[0] = m_last_energy[1] = 0;
+	m_failed = false;
+	m_miss_warned = false;
+	m_mstats_printed = false;
+	memset(&m_mstats, 0, sizeof(m_mstats));
+	m_pending.clear();
+	Engine::Reset();
+}
+
+void Engine_GPU::FreeDevice()
+{
+	if (m_device < 0)
+		return;
+	gpu_set_device(m_device);
+	for (size_t n = 0; n < m_Eng_exts.size(); ++n)
+	{
+		Engine_GPU_Extension* ext = dynamic_cast<Engine_GPU_Extension*>(m_Eng_exts[n]);
+		if (ext)
+			ext->FreeDevice();
+	}
+	gpu_energy_destroy(m_energy);
+	m_energy = NULL;
+	gpu_upml_destroy(m_upml);
+	m_upml = NULL;
+	gpu_dirty_curr_destroy(m_dirty_curr);
+	m_dirty_curr = NULL;
+	gpu_gather_destroy(m_gather);
+	m_gather = NULL;
+	for (int k = 0; k < 2; ++k)
+	{
+		gpu_event_destroy(m_mirror_ev[k]);
+		m_mirror_ev[k] = NULL;
+	}
+	gpu_free(d_volt);
+	gpu_free(d_curr);
+	gpu_free(d_volt_alt);
+	gpu_free(d_curr_alt);
+	d_volt = d_curr = d_volt_alt = d_curr_alt = NULL;
+	m_fused = false;
+	m_dirty_in_upml = false;
+	m_upml_vp = m_upml_cp = 0;
+	std::vector<unsigned int>().swap(m_dirty_ci);
+	std::vector<unsigned int>().swap(m_dirty_cj);
+	std::vector<unsigned int>().swap(m_dirty_ck);
+	for (int k = 0; k < 4; ++k)
+	{
+		gpu_free(d_coeff[k]);
+		d_coeff[k] = NULL;
+	}
+	for (int h = 0; h < 2; ++h)
+	{
+		gpu_free(d_cidx[h]);
+		gpu_free(d_ctab[h]);
+		d_cidx[h] = NULL;
+		d_ctab[h] = NULL;
+	}
+	m_coeff = gpu_core_coeff();
+	if (m_stream_valid)
+		gpu_stream_destroy(m_stream);
+	m_stream = 0;
+	m_stream_valid = false;
+	m_device_bytes = 0;
+}
+
+void Engine_GPU::Fail(const std::string& msg) const
+{
+	if (!m_failed)
+		cerr << "Engine_GPU: Error: " << msg << endl;
+	m_failed = true;
+}
+
+void Engine_GPU::InitExtensions()
+{
+	// No CPU engine extension is ever created (they would act on the host
+	// mirror). Each active operator extension maps to a GPU one; until its
+	// device update exists it is recorded as pending.
+	m_pending.clear();
+	for (size_t n = 0; n < Op->GetNumberOfExtentions(); ++n)
+	{
+		Operator_Extension* op_ext = Op->GetExtension(n);
+		std::string tag;
+		ExtSupport kind = ClassifyExtension(op_ext, tag);
+		Engine_GPU_Extension* eng_ext = NULL;
+		if (kind == EXT_SUPPORTED)
+		{
+			if (Operator_Ext_Excitation* exc = dynamic_cast<Operator_Ext_Excitation*>(op_ext))
+				eng_ext = new Engine_GPU_Ext_Excitation(exc);
+			else if (Operator_Ext_UPML* upml = dynamic_cast<Operator_Ext_UPML*>(op_ext))
+				eng_ext = new Engine_GPU_Ext_UPML(upml);
+			else if (Operator_Ext_LumpedRLC* rlc = dynamic_cast<Operator_Ext_LumpedRLC*>(op_ext))
+			{
+				if (Engine_GPU_Ext_LumpedRLC::Count(rlc) > 0)
+					eng_ext = new Engine_GPU_Ext_LumpedRLC(rlc);
+			}
+			else if (Operator_Ext_Mur_ABC* mur = dynamic_cast<Operator_Ext_Mur_ABC*>(op_ext))
+				eng_ext = new Engine_GPU_Ext_Mur(mur);
+			else if (Operator_Ext_LorentzMaterial* lor = dynamic_cast<Operator_Ext_LorentzMaterial*>(op_ext))
+				eng_ext = new Engine_GPU_Ext_Dispersive(lor);	// also the conducting sheet
+		}
+		if (eng_ext && m_fault_priority && !dynamic_cast<Engine_GPU_Ext_UPML*>(eng_ext))
+			eng_ext->SetPriority(m_fault_priority_value);
+		if (eng_ext)
+		{
+			eng_ext->SetEngine(this);
+			m_Eng_exts.push_back(eng_ext);
+		}
+		else if (kind == EXT_PENDING && std::find(m_pending.begin(), m_pending.end(), tag) == m_pending.end())
+			m_pending.push_back(tag);
+	}
+}
+
+bool Engine_GPU::ReadEnvironment(std::string& err)
+{
+	// OPENEMS_GPU_MIRROR: how the host mirror is refreshed (see MirrorMode).
+	const char* mirror = getenv("OPENEMS_GPU_MIRROR");
+	m_mirror = MIRROR_FOOTPRINT;
+	if (mirror && std::string(mirror) == "full")
+		m_mirror = MIRROR_FULL;
+	else if (mirror && *mirror && std::string(mirror) != "footprint")
+	{
+		err = std::string("OPENEMS_GPU_MIRROR=") + mirror + ": expected 'footprint' (the default) or 'full'";
+		return false;
+	}
+
+	// OPENEMS_GPU_FD: where the E/H frequency-domain dumps accumulate.
+	const char* fd = getenv("OPENEMS_GPU_FD");
+	m_fd_mode = FD_DEVICE;
+	if (fd && std::string(fd) == "host")
+		m_fd_mode = FD_HOST;
+	else if (fd && *fd && std::string(fd) != "device")
+	{
+		err = std::string("OPENEMS_GPU_FD=") + fd + ": expected 'device' (the default) or 'host'";
+		return false;
+	}
+
+	// OPENEMS_GPU_COEFF: how the core coefficients are kept (see CoeffMode).
+	const char* coeff = getenv("OPENEMS_GPU_COEFF");
+	m_coeff_mode = COEFF_AUTO;
+	if (coeff && std::string(coeff) == "arrays")
+		m_coeff_mode = COEFF_ARRAYS;
+	else if (coeff && std::string(coeff) == "compressed")
+		m_coeff_mode = COEFF_COMPRESSED;
+	else if (coeff && *coeff && std::string(coeff) != "auto")
+	{
+		err = std::string("OPENEMS_GPU_COEFF=") + coeff + ": expected 'auto' (the default), 'arrays' or 'compressed'";
+		return false;
+	}
+
+	// OPENEMS_GPU_FUSED: fused E+H stepping vs split UpdateVoltages/UpdateCurrents.
+	const char* fused = getenv("OPENEMS_GPU_FUSED");
+	m_fused_mode = FUSED_AUTO;
+	if (fused && std::string(fused) == "on")
+		m_fused_mode = FUSED_ON;
+	else if (fused && std::string(fused) == "off")
+		m_fused_mode = FUSED_OFF;
+	else if (fused && *fused && std::string(fused) != "auto")
+	{
+		err = std::string("OPENEMS_GPU_FUSED=") + fused + ": expected 'auto' (the default), 'on' or 'off'";
+		return false;
+	}
+
+	// OPENEMS_GPU_FAULT=1: test hook, a device error at timestep 100
+	// (OPENEMS_GPU_FAULT_STEP moves it). OPENEMS_GPU_FAULT=energy: the
+	// first energy reduction for the end criteria fails instead.
+	// OPENEMS_GPU_FAULT=fd-vram: the frequency-domain dumps find no free
+	// device memory and accumulate on the host.
+	// OPENEMS_GPU_FAULT=priority:P: the GPU extensions other than the UPML
+	// get priority P, e.g. above ENG_EXT_PRIO_UPML (1e6) to see the UPML
+	// order check refuse the model.
+	m_fault_ts = -1;
+	m_fault_energy = false;
+	m_fault_fd_vram = false;
+	m_fault_priority = false;
+	const char* fault = getenv("OPENEMS_GPU_FAULT");
+	if (fault && *fault && std::string(fault) == "energy")
+	{
+		m_fault_energy = true;
+		cerr << "Engine_GPU: Warning: OPENEMS_GPU_FAULT=energy is set, the first energy reduction will fail" << endl;
+	}
+	else if (fault && std::string(fault) == "fd-vram")
+	{
+		m_fault_fd_vram = true;
+		cerr << "Engine_GPU: Warning: OPENEMS_GPU_FAULT=fd-vram is set, the frequency-domain dumps see no free "
+			 << "device memory" << endl;
+	}
+	else if (fault && std::string(fault).compare(0, 9, "priority:") == 0)
+	{
+		char* end = NULL;
+		long p = strtol(fault + 9, &end, 10);
+		if (end == fault + 9 || *end || p < -2000000000L || p > 2000000000L)
+		{
+			err = std::string("OPENEMS_GPU_FAULT=") + fault + ": expected priority:<integer>";
+			return false;
+		}
+		m_fault_priority = true;
+		m_fault_priority_value = (int)p;
+		cerr << "Engine_GPU: Warning: OPENEMS_GPU_FAULT is set, every extension but the UPML gets priority " << p
+			 << endl;
+	}
+	else if (fault && *fault && std::string(fault) != "0")
+	{
+		if (std::string(fault) != "1")
+		{
+			err = std::string("OPENEMS_GPU_FAULT=") + fault + ": expected 0, 1, energy, fd-vram or priority:<integer>";
+			return false;
+		}
+		m_fault_ts = 100;
+		const char* step = getenv("OPENEMS_GPU_FAULT_STEP");
+		if (step && *step)
+		{
+			char* end = NULL;
+			long long ts = strtoll(step, &end, 10);
+			if (*end || ts < 0)
+			{
+				err = std::string("OPENEMS_GPU_FAULT_STEP=") + step + ": expected a timestep";
+				return false;
+			}
+			m_fault_ts = ts;
+		}
+		cerr << "Engine_GPU: Warning: OPENEMS_GPU_FAULT is set, a device error will be injected at timestep "
+			 << m_fault_ts << endl;
+	}
+	return true;
+}
+
+bool Engine_GPU::Setup(std::string& err)
+{
+	if (!ReadEnvironment(err))
+		return false;
+
+	// Host mirror (zeroed), InitExtensions, priority sort.
+	Engine::Init();
+	if (!Engine_GPU_Ext_UPML::CheckOrder(m_Eng_exts, err))
+		return false;
+
+	if (m_grid.nx >= 65536 || m_grid.ny == 0 || m_grid.nz == 0)
+	{
+		err = "grid shape not supported by the GPU kernels (needs fewer than 65536 x-lines)";
+		return false;
+	}
+	if (!SetupDevice(err) || !UploadCoefficients(err) || !UploadExtensions(err) || !SetupMirror(err))
+		return false;
+
+	m_energy = gpu_energy_create(m_grid);
+	if (!m_energy)
+	{
+		err = std::string("allocating the energy reduction buffers failed: ") + gpu_status_message();
+		return false;
+	}
+	m_device_bytes += gpu_energy_device_bytes(m_energy);
+
+	// Fields start at zero, padding included.
+	size_t bytes = gpu_core_array_size(m_grid) * sizeof(float);
+	if (!gpu_memset(d_volt, 0, bytes, m_stream) || !gpu_memset(d_curr, 0, bytes, m_stream)
+		|| (m_fused && (!gpu_memset(d_volt_alt, 0, bytes, m_stream) || !gpu_memset(d_curr_alt, 0, bytes, m_stream)))
+		|| !gpu_stream_sync(m_stream))
+	{
+		err = std::string("clearing the device fields failed: ") + gpu_status_message();
+		return false;
+	}
+	if (g_settings.GetVerboseLevel() > 0)
+	{
+		std::ostringstream msg;	// leaves cout's format alone
+		const size_t core = (m_fused ? 4 : 2) * bytes + CoeffBytes();
+		msg << "GPU engine: device memory: " << std::fixed << std::setprecision(1) << m_device_bytes / 1048576.0
+			<< " MiB held by the engine (fields and coefficients " << core / 1048576.0
+			<< " MiB, rows of " << m_grid.nzp << " values for " << m_grid.nz
+			<< " z lines); frequency-domain dumps report their own";
+		cout << msg.str() << endl;
+	}
+	return true;
+}
+
+bool Engine_GPU::SetupDevice(std::string& err)
+{
+	std::string want = "auto";
+	try
+	{
+		const boost::program_options::variable_value& v = g_settings.getOption("gpu-device");
+		if (!v.empty())
+			want = v.as<std::string>();
+	}
+	catch (...)
+	{
+	}
+
+	std::vector<gpu_device_info> devs;
+	bool fallback = false;
+	int dev = gpu_select_device(want, devs, err, &fallback);
+	if (dev < 0)
+		return false;
+	if (!gpu_set_device(dev))
+	{
+		err = std::string("cannot use GPU device: ") + gpu_status_message();
+		return false;
+	}
+	m_device = dev;
+	const gpu_device_info& info = devs[dev];
+	size_t free_b = 0, total_b = 0;
+	if (!gpu_mem_info(&free_b, &total_b))
+	{
+		err = std::string("cannot query device memory: ") + gpu_status_message();
+		return false;
+	}
+
+	cout << "Create FDTD engine (GPU: " << gpu_backend_info() << ", device " << dev << ": " << info.name
+		 << " " << info.arch << ", pci " << gpu_pci_addr(info) << ", " << gib(free_b) << " free)" << endl;
+	if (fallback)
+		cerr << "Engine_GPU: Warning: every GPU drives a display; using device 0 (choose one with --gpu-device)" << endl;
+
+	// The core kernels' launch shape follows this device's architecture
+	// (or OPENEMS_GPU_CORE_LAUNCH); resolve it again for this device.
+	gpu_core_reset_launch();
+	gpu_core_get_launch(NULL);
+
+	size_t array_bytes = gpu_core_array_size(m_grid) * sizeof(float);
+	// Compress the coefficients on the host first: the device memory
+	// needed depends on it.
+	bool compress = false;
+	double compress_s = 0;
+	if (m_coeff_mode != COEFF_ARRAYS)
+	{
+		auto t0 = std::chrono::steady_clock::now();
+		const size_t max_rows = m_coeff_mode == COEFF_AUTO ? CoeffMaxRows() : (size_t)0xffffffffu;
+		compress = m_Op_GPU->CompressCoefficients(m_ctab_rows, m_ctab_idx, m_grid.nzp, max_rows, m_coeff_distinct);
+		compress_s = seconds_since(t0);
+		if (!compress && m_coeff_mode == COEFF_COMPRESSED)
+		{
+			err = "OPENEMS_GPU_COEFF=compressed: the operator has no compressed store to build the tables from";
+			return false;
+		}
+	}
+	for (int h = 0; h < 2; ++h)
+	{
+		m_coeff.rows[h] = compress ? (unsigned)(m_ctab_rows[h].size() / 6) : 0;
+		m_coeff.idx16[h] = compress && m_coeff.rows[h] <= 65536u;
+	}
+	const size_t coeff_bytes = CoeffBytes();
+	if (g_settings.GetVerboseLevel() > 0)
+	{
+		if (compress)
+			cout << "GPU engine: coefficients compressed: " << m_coeff.rows[0] << " + " << m_coeff.rows[1]
+				 << " distinct sets (voltage + current), " << (m_coeff.idx16[0] ? 16 : 32) << "/"
+				 << (m_coeff.idx16[1] ? 16 : 32) << "-bit indices, " << gib(coeff_bytes) << " instead of "
+				 << gib(4 * array_bytes) << " (" << compress_s << " s)" << endl;
+		else if (m_coeff_mode == COEFF_ARRAYS)
+			cout << "GPU engine: coefficients as arrays (OPENEMS_GPU_COEFF=arrays)" << endl;
+		else
+			cout << "GPU engine: coefficients as arrays: more than " << CoeffMaxRows() << " distinct sets in a "
+				 << "half step (" << m_coeff_distinct[0] << " voltage, " << m_coeff_distinct[1] << " current sets "
+				 << "when counting stopped; " << compress_s << " s)" << endl;
+	}
+	std::vector<gpu_upml_slab> slabs = Engine_GPU_Ext_UPML::Slabs(m_Eng_exts);
+	size_t upml_need = gpu_upml_bytes_needed((unsigned)slabs.size(), slabs.data());
+	size_t ext_need = 0;
+	bool overflow = false;
+	for (size_t n = 0; !overflow && n < m_Eng_exts.size(); ++n)
+		if (const Engine_GPU_Extension* ext = dynamic_cast<const Engine_GPU_Extension*>(m_Eng_exts[n]))
+		{
+			const size_t eb = ext->GetDeviceBytesNeeded();
+			if (eb > std::numeric_limits<size_t>::max() - ext_need)
+				overflow = true;
+			else
+				ext_need += eb;
+		}
+
+	// Decide whether to use fused E+H stepping (needs ping-pong field buffers,
+	// double-buffered UPML volt flux, and dirty H-cell patching after
+	// Apply2Voltages).
+	m_fused = false;
+	m_dirty_in_upml = false;
+	m_dirty_ci.clear();
+	m_dirty_cj.clear();
+	m_dirty_ck.clear();
+	if (!overflow && m_fused_mode != FUSED_OFF && m_pending.empty())
+	{
+		bool can_fuse = true;
+		std::vector<Engine_GPU_Extension::VoltEdge> edges;
+		for (size_t n = 0; can_fuse && n < m_Eng_exts.size(); ++n)
+		{
+			const Engine_GPU_Extension* ext = dynamic_cast<const Engine_GPU_Extension*>(m_Eng_exts[n]);
+			if (!ext || !ext->CollectVoltEdges(edges))
+				can_fuse = false;
+		}
+		if (!can_fuse && m_fused_mode == FUSED_ON)
+		{
+			err = "OPENEMS_GPU_FUSED=on: one or more extensions are not compatible with fused E+H stepping";
+			return false;
+		}
+		if (can_fuse)
+		{
+			const size_t ny_s = m_grid.ny, nz_s = m_grid.nz;
+			const size_t cells = (size_t)m_grid.nx * ny_s * nz_s;
+			std::vector<unsigned long long> keys;
+			keys.reserve(edges.size() * 3);
+			auto add_h = [&](unsigned int hi, unsigned int hj, unsigned int hk) {
+				// Non-core H-cells (i == nx-1 or j == ny-1) never read volt.
+				if (hi + 1 < m_grid.nx && hj + 1 < m_grid.ny && hk < m_grid.nz)
+					keys.push_back(((unsigned long long)hi * ny_s + hj) * nz_s + hk);
+			};
+			for (size_t e = 0; e < edges.size(); ++e)
+			{
+				const unsigned int d = edges[e].dir;
+				const unsigned int x = edges[e].x, y = edges[e].y, z = edges[e].z;
+				add_h(x, y, z);
+				if (d == 0)
+				{
+					if (y > 0)
+						add_h(x, y - 1, z);
+					if (z > 0)
+						add_h(x, y, z - 1);
+				}
+				else if (d == 1)
+				{
+					if (x > 0)
+						add_h(x - 1, y, z);
+					if (z > 0)
+						add_h(x, y, z - 1);
+				}
+				else
+				{
+					if (x > 0)
+						add_h(x - 1, y, z);
+					if (y > 0)
+						add_h(x, y - 1, z);
+				}
+			}
+			std::sort(keys.begin(), keys.end());
+			keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
+
+			bool dirty_upml = false;
+			const bool count_ok = keys.size() <= std::numeric_limits<unsigned int>::max();
+			const bool auto_ok = count_ok
+								 && (!compress || (m_coeff.rows[0] <= 524288u && m_coeff.rows[1] <= 524288u))
+								 && (keys.size() <= cells / 10);
+			if (m_fused_mode == FUSED_ON ? count_ok : auto_ok)
+			{
+				for (size_t q = 0; !dirty_upml && q < keys.size(); ++q)
+				{
+					const unsigned long long k = keys[q];
+					const unsigned int hk = (unsigned int)(k % nz_s);
+					const unsigned long long xy = k / nz_s;
+					const unsigned int hj = (unsigned int)(xy % ny_s);
+					const unsigned int hi = (unsigned int)(xy / ny_s);
+					for (size_t s = 0; s < slabs.size(); ++s)
+						if (hi >= slabs[s].start[0] && hi < slabs[s].start[0] + slabs[s].num[0]
+							&& hj >= slabs[s].start[1] && hj < slabs[s].start[1] + slabs[s].num[1]
+							&& hk >= slabs[s].start[2] && hk < slabs[s].start[2] + slabs[s].num[2])
+						{
+							dirty_upml = true;
+							break;
+						}
+				}
+				size_t extra_upml = 0;
+				if (!slabs.empty())
+				{
+					size_t flux_bytes = 0;
+					for (size_t s = 0; s < slabs.size(); ++s)
+						flux_bytes += (size_t)3 * slabs[s].num[0] * slabs[s].num[1] * slabs[s].num[2] * sizeof(float);
+					extra_upml = (dirty_upml ? 2 : 1) * flux_bytes;
+				}
+				const size_t upml_need_fused =
+					(upml_need == std::numeric_limits<size_t>::max()
+					 || extra_upml > std::numeric_limits<size_t>::max() - upml_need)
+						? std::numeric_limits<size_t>::max()
+						: upml_need + extra_upml;
+				const size_t dirty_bytes = keys.size() * 3 * sizeof(unsigned int);
+				size_t need_f = 4 * array_bytes + coeff_bytes + ext_need + dirty_bytes;
+				const bool f_ov = (upml_need_fused == std::numeric_limits<size_t>::max())
+								  || (upml_need_fused > std::numeric_limits<size_t>::max() - need_f);
+				if (!f_ov)
+					need_f += upml_need_fused;
+				// In auto mode leave an extra 512 MiB of headroom so fused
+				// ping-pong buffers never push FD dumps onto the host.
+				const size_t reserve = GPU_VRAM_RESERVE + (m_fused_mode == FUSED_AUTO ? ((size_t)512 << 20) : 0);
+				if (!f_ov && free_b > reserve && need_f <= free_b - reserve)
+				{
+					m_fused = true;
+					m_dirty_in_upml = dirty_upml;
+					upml_need = upml_need_fused;
+					m_dirty_ci.resize(keys.size());
+					m_dirty_cj.resize(keys.size());
+					m_dirty_ck.resize(keys.size());
+					for (size_t q = 0; q < keys.size(); ++q)
+					{
+						const unsigned long long k = keys[q];
+						m_dirty_ck[q] = (unsigned int)(k % nz_s);
+						const unsigned long long xy = k / nz_s;
+						m_dirty_cj[q] = (unsigned int)(xy % ny_s);
+						m_dirty_ci[q] = (unsigned int)(xy / ny_s);
+					}
+				}
+				else if (m_fused_mode == FUSED_ON)
+				{
+					err = "OPENEMS_GPU_FUSED=on: the model needs " + gib(need_f) + " of device memory, device "
+						  + std::to_string(dev) + " has " + gib(free_b) + " free";
+					return false;
+				}
+			}
+		}
+	}
+
+	const size_t field_copies = m_fused ? 4 : 2;
+	const size_t dirty_need = m_fused ? m_dirty_ci.size() * 3 * sizeof(unsigned int) : 0;
+	size_t need = field_copies * array_bytes + coeff_bytes;
+	overflow = overflow || (upml_need == std::numeric_limits<size_t>::max())
+			   || (upml_need > std::numeric_limits<size_t>::max() - need)
+			   || (ext_need > std::numeric_limits<size_t>::max() - need - upml_need)
+			   || (dirty_need > std::numeric_limits<size_t>::max() - need - upml_need - ext_need);
+	if (!overflow)
+		need += upml_need + ext_need + dirty_need;
+	if (overflow || free_b <= GPU_VRAM_RESERVE || need > free_b - GPU_VRAM_RESERVE)
+	{
+		err = "the model needs " + gib(need) + " of device memory, device " + std::to_string(dev) + " has "
+			  + gib(free_b) + " free";
+		return false;
+	}
+
+	if (!gpu_stream_create(&m_stream))
+	{
+		err = std::string("cannot create a stream: ") + gpu_status_message();
+		return false;
+	}
+	m_stream_valid = true;
+
+	bool ok = gpu_malloc((void**)&d_volt, array_bytes) && gpu_malloc((void**)&d_curr, array_bytes);
+	if (ok && m_fused)
+		ok = gpu_malloc((void**)&d_volt_alt, array_bytes) && gpu_malloc((void**)&d_curr_alt, array_bytes);
+	if (compress)
+		for (int h = 0; ok && h < 2; ++h)
+			ok = gpu_malloc(&d_cidx[h], CoeffIndexBytes(h))
+				 && gpu_malloc((void**)&d_ctab[h], m_ctab_rows[h].size() * sizeof(float));
+	else
+		for (int k = 0; ok && k < 4; ++k)
+			ok = gpu_malloc((void**)&d_coeff[k], array_bytes);
+	if (!ok)
+	{
+		err = "allocating " + gib(need) + " of device memory failed: " + gpu_status_message();
+		return false;
+	}
+	m_device_bytes = field_copies * array_bytes + coeff_bytes;
+	return true;
+}
+
+size_t Engine_GPU::CoeffIndexBytes(int h) const
+{
+	return (size_t)m_grid.nx * m_grid.ny * m_grid.nzp
+		   * (m_coeff.idx16[h] ? sizeof(unsigned short) : sizeof(unsigned));
+}
+
+size_t Engine_GPU::CoeffBytes() const
+{
+	if (!m_coeff.rows[0])
+		return 4 * gpu_core_array_size(m_grid) * sizeof(float);
+	return CoeffIndexBytes(0) + CoeffIndexBytes(1) + ((size_t)m_coeff.rows[0] + m_coeff.rows[1]) * 6 * sizeof(float);
+}
+
+bool Engine_GPU::UploadCompressed(std::string& err)
+{
+	auto t0 = std::chrono::steady_clock::now();
+	bool ok = true;
+	for (int h = 0; ok && h < 2; ++h)
+	{
+		if (m_coeff.idx16[h])
+		{
+			std::vector<unsigned short> idx16(m_ctab_idx[h].begin(), m_ctab_idx[h].end());
+			ok = gpu_memcpy_h2d(d_cidx[h], idx16.data(), idx16.size() * sizeof(unsigned short), m_stream)
+				 && gpu_stream_sync(m_stream);	// before idx16 goes
+		}
+		else
+			ok = gpu_memcpy_h2d(d_cidx[h], m_ctab_idx[h].data(), m_ctab_idx[h].size() * sizeof(unsigned), m_stream);
+		ok = ok && gpu_memcpy_h2d(d_ctab[h], m_ctab_rows[h].data(), m_ctab_rows[h].size() * sizeof(float), m_stream)
+			 && gpu_stream_sync(m_stream);
+	}
+	if (!ok)
+	{
+		err = std::string("uploading the operator failed: ") + gpu_status_message();
+		return false;
+	}
+	for (int h = 0; h < 2; ++h)
+	{
+		std::vector<float>().swap(m_ctab_rows[h]);
+		std::vector<unsigned int>().swap(m_ctab_idx[h]);
+		m_coeff.idx[h] = d_cidx[h];
+		m_coeff.tab[h] = d_ctab[h];
+	}
+	m_upload_s = seconds_since(t0);
+	if (g_settings.GetVerboseLevel() > 0)
+		cout << "GPU engine: uploaded the compressed coefficients in " << m_upload_s << " s" << endl;
+	return true;
+}
+
+bool Engine_GPU::UploadCoefficients(std::string& err)
+{
+	if (d_cidx[0])
+		return UploadCompressed(err);
+	auto t0 = std::chrono::steady_clock::now();
+
+	// One component of one coefficient at a time, through two staging
+	// buffers: flattening the next component overlaps the upload of the
+	// previous one, and the host peak stays at two components.
+	const size_t comp = (size_t)m_grid.nx * m_grid.ny * m_grid.nzp;
+	const size_t comp_bytes = comp * sizeof(float);
+	float* stage[2] = {NULL, NULL};
+	std::vector<float> pageable[2];
+	const bool was_ok = gpu_status_ok();
+	bool pinned = gpu_malloc_host((void**)&stage[0], comp_bytes) && gpu_malloc_host((void**)&stage[1], comp_bytes);
+	if (!pinned)
+	{
+		// Pinned memory is an optimisation; fall back to synchronous copies.
+		gpu_free_host(stage[0]);
+		gpu_free_host(stage[1]);
+		if (was_ok)
+			gpu_status_clear();
+		for (int b = 0; b < 2; ++b)
+		{
+			pageable[b].resize(comp);
+			stage[b] = pageable[b].data();
+		}
+	}
+
+	bool ok = true;
+	unsigned int threads = m_Op_GPU->GetNumThreads();
+	int t = 0;
+	for (int kind = 0; ok && kind < 4; ++kind)
+		for (unsigned int n = 0; ok && n < 3; ++n, ++t)
+		{
+			float* buf = stage[t % 2];
+			m_Op_GPU->FlattenCoefficients(n, (Operator_GPU::CoeffKind)kind, buf, m_grid.nzp, threads);
+			// the upload of t-1 must be done before t-1's buffer is reused at t+1
+			ok = gpu_stream_sync(m_stream)
+				 && gpu_memcpy_h2d(d_coeff[kind] + n * comp, buf, comp_bytes, m_stream);
+			if (ok && !pinned)
+				ok = gpu_stream_sync(m_stream);
+		}
+	ok = gpu_stream_sync(m_stream) && ok;
+	if (pinned)
+	{
+		gpu_free_host(stage[0]);
+		gpu_free_host(stage[1]);
+	}
+	if (!ok)
+	{
+		err = std::string("uploading the operator failed: ") + gpu_status_message();
+		return false;
+	}
+	m_upload_s = seconds_since(t0);
+	m_coeff.vv = d_coeff[Operator_GPU::COEFF_VV];
+	m_coeff.vi = d_coeff[Operator_GPU::COEFF_VI];
+	m_coeff.ii = d_coeff[Operator_GPU::COEFF_II];
+	m_coeff.iv = d_coeff[Operator_GPU::COEFF_IV];
+	if (g_settings.GetVerboseLevel() > 0)
+		cout << "GPU engine: flattened and uploaded " << gib(4 * 3 * comp_bytes) << " of coefficients in "
+			 << m_upload_s << " s (" << (pinned ? "pinned" : "pageable") << " staging, " << threads
+			 << " threads)" << endl;
+	return true;
+}
+
+bool Engine_GPU::UploadExtensions(std::string& err)
+{
+	for (size_t n = 0; n < m_Eng_exts.size(); ++n)
+	{
+		Engine_GPU_Extension* ext = dynamic_cast<Engine_GPU_Extension*>(m_Eng_exts[n]);
+		if (!ext)
+		{
+			err = "a CPU engine extension (" + m_Eng_exts[n]->GetExtensionName() + ") is attached to the GPU engine";
+			return false;
+		}
+		if (!ext->Upload(err))
+		{
+			err = ext->GetExtensionName() + ": " + err;
+			return false;
+		}
+		m_device_bytes += ext->GetDeviceBytes();
+	}
+
+	// The UPML slabs of all faces go to the core kernels together.
+	m_upml = Engine_GPU_Ext_UPML::Upload(m_Eng_exts, m_grid, m_stream, err, m_fused, m_fused && m_dirty_in_upml);
+	if (!m_upml && !err.empty())
+		return false;
+	m_device_bytes += gpu_upml_device_bytes(m_upml);
+	if (m_fused && !m_dirty_ci.empty())
+	{
+		m_dirty_curr = gpu_dirty_curr_create((unsigned)m_dirty_ci.size(), m_dirty_ci.data(), m_dirty_cj.data(),
+											 m_dirty_ck.data(), m_stream);
+		if (!m_dirty_curr)
+		{
+			err = std::string("uploading the fused dirty-cell list failed: ") + gpu_status_message();
+			return false;
+		}
+		m_device_bytes += gpu_dirty_curr_device_bytes(m_dirty_curr);
+	}
+	std::vector<unsigned int>().swap(m_dirty_ci);
+	std::vector<unsigned int>().swap(m_dirty_cj);
+	std::vector<unsigned int>().swap(m_dirty_ck);
+	if (m_upml && g_settings.GetVerboseLevel() > 0)
+		cout << "GPU engine: UPML: " << gpu_upml_count(m_upml) << " slabs fused into the core updates, "
+			 << gib(gpu_upml_device_bytes(m_upml)) << " (" << gpu_upml_rows(m_upml, 0) << " + "
+			 << gpu_upml_rows(m_upml, 1) << " distinct coefficient sets)" << endl;
+	if (g_settings.GetVerboseLevel() > 0)
+	{
+		const char* src = "";
+		const gpu_core_launch l = gpu_core_get_launch(&src);
+		cout << "GPU engine: core launch shape " << l.bx << "x" << l.by << " (" << src << ")" << endl;
+		if (m_fused)
+			cout << "GPU engine: fused E+H stepping active (" << gpu_dirty_curr_count(m_dirty_curr)
+				 << " dirty H-cells" << (m_dirty_in_upml ? ", double-buffered UPML curr flux" : "") << ")" << endl;
+	}
+	return true;
+}
+
+bool Engine_GPU::IterateTS(unsigned int iterTS)
+{
+	if (iterTS > 0 && !m_failed && !m_pending.empty())
+	{
+		std::string list;
+		for (size_t n = 0; n < m_pending.size(); ++n)
+			list += (n ? ", " : "") + m_pending[n];
+		Fail("this build of the GPU engine has no device update for: " + list + "; stopping at timestep "
+			 + std::to_string(numTS));
+	}
+	if (!m_failed && !gpu_set_device(m_device))
+		Fail(std::string("cannot use GPU device: ") + gpu_status_message());
+	if (!m_failed && !UpdateFootprint())
+		Fail(std::string("uploading the mirror footprint failed: ") + gpu_status_message());
+
+	if (m_fused)
+	{
+		for (unsigned int n = 0; n < iterTS && !m_failed; ++n)
+		{
+			unsigned int ts = numTS;
+			DoPreVoltageUpdates();
+			if (!m_failed && (long long)numTS == m_fault_ts)
+			{
+				gpu_inject_fault(m_stream);
+				Fail(std::string("injected device error (OPENEMS_GPU_FAULT) at timestep ") + std::to_string(numTS)
+					 + ": " + gpu_status_message());
+			}
+			if (!m_failed)
+			{
+				if (!gpu_core_step_fused(m_grid, d_volt, d_volt_alt, d_curr, d_curr_alt, m_coeff, m_stream, m_upml,
+										 m_upml_vp, m_upml_cp))
+					Fail(std::string("fused core step: ") + gpu_status_message());
+				else
+				{
+					std::swap(d_volt, d_volt_alt);
+					if (m_upml)
+						m_upml_vp ^= 1;
+				}
+			}
+			if (!m_failed)
+			{
+				DoPostVoltageUpdates();
+				Apply2Voltages();
+			}
+			if (!m_failed)
+			{
+				if (m_dirty_curr && !gpu_core_patch_curr(m_grid, m_dirty_curr, d_curr, d_curr_alt, d_volt, m_coeff,
+														 m_stream, m_dirty_in_upml ? m_upml : NULL, m_upml_cp))
+					Fail(std::string("current patch-up: ") + gpu_status_message());
+				else
+				{
+					std::swap(d_curr, d_curr_alt);
+					if (m_upml && m_dirty_in_upml)
+						m_upml_cp ^= 1;
+				}
+			}
+			if (!m_failed)
+				Apply2Current();
+			if (m_failed)
+				numTS = ts;
+			else
+				++numTS;
+		}
+		return ChunkEnd();
+	}
+
+	// Engine::IterateTS runs the extension hooks and the overridden core
+	// updates in the CPU engines' order and counts numTS on the host. A step
+	// that failed while launching does not count.
+	for (unsigned int n = 0; n < iterTS && !m_failed; ++n)
+	{
+		unsigned int ts = numTS;
+		Engine::IterateTS(1);
+		if (m_failed)
+			numTS = ts;
+	}
+	return ChunkEnd();
+}
+
+bool Engine_GPU::ChunkEnd()
+{
+	if (m_failed)
+		return false;
+	bool queued = QueueMirrorRefresh();
+	// Execution errors of the kernels surface here.
+	if (!gpu_stream_sync(m_stream))
+	{
+		Fail(std::string("the device failed before timestep ") + std::to_string(numTS) + ": "
+			 + gpu_status_message());
+		return false;
+	}
+	if (!queued)
+	{
+		Fail(std::string("reading the fields back failed at timestep ") + std::to_string(numTS) + ": "
+			 + gpu_status_message());
+		return false;
+	}
+	FinishMirrorRefresh();
+	return true;
+}
+
+bool Engine_GPU::SetupMirror(std::string& err)
+{
+	// The mirror equals the device at timestep 0 (both are zero), so the
+	// processing at timestep 0 reads current values wherever it reads.
+	for (int f = 0; f < 2; ++f)
+	{
+		MirrorField& m = m_mf[f];
+		m.valid_ts = numTS;
+		m.whole = (m_mirror == MIRROR_FULL);
+		m.list.clear();
+		m.fresh.clear();
+		m.bits.clear();
+	}
+	if (!gpu_event_create(&m_mirror_ev[0]) || !gpu_event_create(&m_mirror_ev[1]))
+	{
+		err = std::string("creating the mirror timing events failed: ") + gpu_status_message();
+		return false;
+	}
+	if (m_mirror == MIRROR_FULL)
+		return true;
+
+	size_t values = (size_t)3 * numLines[0] * numLines[1] * numLines[2];
+	for (int f = 0; f < 2; ++f)
+	{
+		MirrorField& m = m_mf[f];
+		m.bits.assign((values + 63) / 64, 0);
+		// The gather indexes the device array with 32 bits.
+		if (gpu_core_array_size(m_grid) > std::numeric_limits<unsigned int>::max())
+			m.whole = true;
+	}
+	// Run the gather kernel once, so that the first chunk end does not pay
+	// for loading it.
+	unsigned int zero = 0;
+	m_gather = gpu_gather_create();
+	if (!m_gather || !gpu_gather_set(m_gather, &zero, 1, 0, 1, m_stream)
+		|| !gpu_gather_launch(m_gather, d_volt, d_curr, m_stream) || !gpu_stream_sync(m_stream)
+		|| !gpu_gather_set(m_gather, NULL, 0, 0, 1, m_stream))
+	{
+		err = std::string("setting up the mirror gather failed: ") + gpu_status_message();
+		return false;
+	}
+	m_device_bytes += gpu_gather_device_bytes(m_gather);
+	m_mstats.bitmap_bytes = 2 * m_mf[0].bits.size() * sizeof(unsigned long long);
+	if (g_settings.GetVerboseLevel() > 0)
+	{
+		std::ostringstream msg;	// leaves cout's format alone
+		msg << "GPU engine: host mirror: footprint mode, bitmap " << m_mstats.bitmap_bytes << " bytes ("
+			<< std::fixed << std::setprecision(2) << m_mstats.bitmap_bytes / 1048576.0 << " MiB) for "
+			<< 2 * values << " values";
+		cout << msg.str() << endl;
+	}
+	return true;
+}
+
+bool Engine_GPU::UpdateFootprint()
+{
+	if (m_mirror != MIRROR_FOOTPRINT || (m_mf[0].fresh.empty() && m_mf[1].fresh.empty()))
+		return true;
+	const size_t values = (size_t)3 * numLines[0] * numLines[1] * numLines[2];
+	for (int f = 0; f < 2; ++f)
+	{
+		MirrorField& m = m_mf[f];
+		if (m.fresh.empty())
+			continue;
+		// fresh holds each value once (the bitmap filters repeats).
+		std::sort(m.fresh.begin(), m.fresh.end());
+		std::vector<unsigned int> merged(m.list.size() + m.fresh.size());
+		std::merge(m.list.begin(), m.list.end(), m.fresh.begin(), m.fresh.end(), merged.begin());
+		m.list.swap(merged);
+		std::vector<unsigned int>().swap(m.fresh);
+		if (!m.whole && m.list.size() > values / 4)
+			m.whole = true;	// cheaper to copy the field than to gather and scatter it
+		if (m.whole)
+			std::vector<unsigned int>().swap(m.list);	// the footprint only grows: stays whole
+	}
+
+	// mirror index ((n*nx + i)*ny + j)*nz + k -> device index row*nzp + k
+	std::vector<unsigned int> dev;
+	dev.reserve(m_mf[0].list.size() + m_mf[1].list.size());
+	for (int f = 0; f < 2; ++f)
+		for (size_t t = 0; t < m_mf[f].list.size(); ++t)
+		{
+			unsigned int idx = m_mf[f].list[t];
+			dev.push_back((idx / numLines[2]) * m_grid.nzp + idx % numLines[2]);
+		}
+	m_device_bytes -= gpu_gather_device_bytes(m_gather);
+	if (!gpu_gather_set(m_gather, dev.data(), m_mf[0].list.size(), m_mf[1].list.size(), gpu_core_array_size(m_grid),
+						m_stream))
+		return false;
+	m_device_bytes += gpu_gather_device_bytes(m_gather);
+	m_mstats.list_bytes = (m_mf[0].list.capacity() + m_mf[1].list.capacity()) * sizeof(unsigned int);
+	m_mstats.whole[0] = m_mf[0].whole;
+	m_mstats.whole[1] = m_mf[1].whole;
+	return true;
+}
+
+bool Engine_GPU::QueueFieldCopy(int f) const
+{
+	// When rows are unpadded (nzp == nz), a single contiguous 1D copy avoids
+	// 2D pitch overhead over hundreds of thousands of rows.
+	size_t rows = (size_t)3 * m_grid.nx * m_grid.ny;
+	size_t width = (size_t)m_grid.nz * sizeof(float);
+	if (m_grid.nzp == m_grid.nz)
+		return gpu_memcpy_d2h((f ? curr_ptr : volt_ptr)->data(), f ? d_curr : d_volt, rows * width, m_stream);
+	size_t spitch = (size_t)m_grid.nzp * sizeof(float);
+	return gpu_memcpy2d_d2h((f ? curr_ptr : volt_ptr)->data(), width, f ? d_curr : d_volt, spitch, width, rows,
+							m_stream);
+}
+
+bool Engine_GPU::QueueMirrorRefresh()
+{
+	m_chunk_bytes = 0;
+	const size_t field_bytes = (size_t)3 * numLines[0] * numLines[1] * numLines[2] * sizeof(float);
+	if (!gpu_event_record(m_mirror_ev[0], m_stream))
+		return false;
+	for (int f = 0; f < 2; ++f)
+		if (m_mf[f].whole)
+		{
+			if (!QueueFieldCopy(f))
+				return false;
+			m_chunk_bytes += field_bytes;
+		}
+	if (m_gather)
+	{
+		if (!gpu_gather_launch(m_gather, d_volt, d_curr, m_stream))
+			return false;
+		m_chunk_bytes += (gpu_gather_count(m_gather, 0) + gpu_gather_count(m_gather, 1)) * sizeof(float);
+	}
+	return gpu_event_record(m_mirror_ev[1], m_stream);
+}
+
+void Engine_GPU::FinishMirrorRefresh()
+{
+	// The stream is synchronized: the copies and the gather are done.
+	auto t0 = std::chrono::steady_clock::now();
+	const float* src = gpu_gather_result(m_gather);
+	for (int f = 0; f < 2; ++f)
+	{
+		MirrorField& m = m_mf[f];
+		if (m.whole)
+			m.valid_ts = numTS;
+		// scatter the gathered values into the mirror
+		float* dst = (f ? curr_ptr : volt_ptr)->data();
+		const unsigned int* idx = m.list.data();
+		for (size_t t = 0, n = m.list.size(); t < n; ++t)
+			dst[idx[t]] = src[t];
+		src += m.list.size();
+	}
+
+	float dev_ms = 0;
+	if (!gpu_event_elapsed_ms(m_mirror_ev[0], m_mirror_ev[1], &dev_ms))
+	{
+		gpu_status_clear();	// timing only; not worth failing the run
+		dev_ms = 0;
+	}
+	double host_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+	double ms = dev_ms + host_ms;
+	++m_mstats.chunks;
+	m_mstats.last_bytes = m_chunk_bytes;
+	m_mstats.max_bytes = std::max(m_mstats.max_bytes, m_chunk_bytes);
+	m_mstats.sum_ms += ms;
+	m_mstats.max_ms = std::max(m_mstats.max_ms, ms);
+	m_mstats.sum_device_ms += dev_ms;
+	m_mstats.sum_host_ms += host_ms;
+	if (g_settings.GetVerboseLevel() > 1)
+	{
+		std::ostringstream msg;
+		msg << "GPU engine: chunk end at timestep " << numTS << ": mirror D2H " << m_chunk_bytes << " bytes (";
+		for (int f = 0; f < 2; ++f)
+		{
+			const MirrorField& m = m_mf[f];
+			msg << (f ? ", curr " : "volt ");
+			if (m.whole)
+				msg << "whole field";
+			else
+				msg << m.list.size() << " gathered";
+		}
+		msg << ") in " << std::fixed << std::setprecision(3) << ms << " ms (device " << dev_ms << ", host "
+			<< host_ms << ")";
+		cout << msg.str() << endl;
+	}
+}
+
+void Engine_GPU::FootprintMiss(int f, unsigned int idx) const
+{
+	MirrorField& m = m_mf[f];
+	if (m.valid_ts != (long long)numTS)
+	{
+		// The mirror is not current here: copy the whole field now (the
+		// device is idle between chunks).
+		if (!m_failed && !(gpu_set_device(m_device) && QueueFieldCopy(f) && gpu_stream_sync(m_stream)))
+			Fail(std::string("reading the fields back failed at timestep ") + std::to_string(numTS) + ": "
+				 + gpu_status_message());
+		m.valid_ts = numTS;
+		++m_mstats.miss_copies;
+		if (!m_miss_warned)
+		{
+			m_miss_warned = true;
+			cerr << "Engine_GPU: Warning: at timestep " << numTS << " the processing read "
+				 << (f ? "current" : "voltage") << " values outside the footprint it read at timestep 0"
+				 << " (a probe or dump with a start time?); the whole field was copied to the host for it,"
+				 << " and the values are gathered from now on. Further misses are only counted." << endl;
+		}
+	}
+	m.bits[idx >> 6] |= 1ULL << (idx & 63);
+	m.fresh.push_back(idx);
+	++m_mstats.footprint[f];
+}
+
+void Engine_GPU::PrintMirrorStats() const
+{
+	if (m_mstats_printed || m_mstats.chunks == 0)
+		return;
+	if (g_settings.GetVerboseLevel() < 1 && m_mstats.miss_copies == 0)
+		return;
+	m_mstats_printed = true;
+	std::ostringstream s;
+	s << std::fixed << std::setprecision(3);
+	s << "GPU engine: host mirror (" << (m_mirror == MIRROR_FULL ? "full" : "footprint") << "): "
+	  << m_mstats.chunks << " chunk ends, D2H up to " << m_mstats.max_bytes << " bytes, chunk-end mean "
+	  << m_mstats.sum_ms / m_mstats.chunks << " ms, max " << m_mstats.max_ms << " ms (device mean "
+	  << m_mstats.sum_device_ms / m_mstats.chunks << " ms, host mean " << m_mstats.sum_host_ms / m_mstats.chunks
+	  << " ms)";
+	if (m_mirror == MIRROR_FOOTPRINT)
+	{
+		s << "; footprint " << m_mstats.footprint[0] << (m_mstats.whole[0] ? " (whole field)" : "")
+		  << " volt + " << m_mstats.footprint[1] << (m_mstats.whole[1] ? " (whole field)" : "")
+		  << " curr values, bitmap " << m_mstats.bitmap_bytes << " bytes, lists " << m_mstats.list_bytes
+		  << " bytes; " << m_mstats.miss_copies << " whole-field copies after footprint misses";
+	}
+	cout << s.str() << endl;
+}
+
+void Engine_GPU::UpdateVoltages(unsigned int startX, unsigned int numX)
+{
+	UNUSED(startX);
+	UNUSED(numX);
+	if (m_failed)
+		return;
+	if ((long long)numTS == m_fault_ts)
+	{
+		gpu_inject_fault(m_stream);
+		Fail(std::string("injected device error (OPENEMS_GPU_FAULT) at timestep ") + std::to_string(numTS) + ": "
+			 + gpu_status_message());
+		return;
+	}
+	if (!gpu_core_update_volt(m_grid, d_volt, d_curr, m_coeff, m_stream, m_upml))
+		Fail(std::string("voltage update: ") + gpu_status_message());
+}
+
+void Engine_GPU::UpdateCurrents(unsigned int startX, unsigned int numX)
+{
+	UNUSED(startX);
+	UNUSED(numX);
+	if (m_failed)
+		return;
+	if (!gpu_core_update_curr(m_grid, d_curr, d_volt, m_coeff, m_stream, m_upml))
+		Fail(std::string("current update: ") + gpu_status_message());
+}
+
+void Engine_GPU::SetVolt(unsigned int n, unsigned int x, unsigned int y, unsigned int z, FDTD_FLOAT value)
+{
+	UNUSED(n); UNUSED(x); UNUSED(y); UNUSED(z); UNUSED(value);
+	Fail("SetVolt called on the GPU engine (a CPU extension or processing tried to write a field)");
+}
+
+void Engine_GPU::SetVolt(unsigned int n, const unsigned int pos[3], FDTD_FLOAT value)
+{
+	SetVolt(n, pos[0], pos[1], pos[2], value);
+}
+
+void Engine_GPU::SetCurr(unsigned int n, unsigned int x, unsigned int y, unsigned int z, FDTD_FLOAT value)
+{
+	UNUSED(n); UNUSED(x); UNUSED(y); UNUSED(z); UNUSED(value);
+	Fail("SetCurr called on the GPU engine (a CPU extension or processing tried to write a field)");
+}
+
+void Engine_GPU::SetCurr(unsigned int n, const unsigned int pos[3], FDTD_FLOAT value)
+{
+	SetCurr(n, pos[0], pos[1], pos[2], value);
+}
+
+void Engine_GPU::CalcFastEnergy(double* e, double* h) const
+{
+	// Called between chunks (IterateTS has synchronised the stream), so the
+	// device fields are those of timestep numTS.
+	if (!m_failed && !gpu_set_device(m_device))
+		Fail(std::string("cannot use GPU device: ") + gpu_status_message());
+	if (!m_failed && m_fault_energy)
+	{
+		m_fault_energy = false;
+		gpu_inject_fault(m_stream);
+		Fail(std::string("injected device error (OPENEMS_GPU_FAULT=energy) in the energy reduction at timestep ")
+			 + std::to_string(numTS) + ": " + gpu_status_message());
+	}
+	double E = 0, H = 0;
+	if (!m_failed && !gpu_energy_sum(m_energy, d_volt, d_curr, &E, &H, m_stream))
+		Fail(std::string("energy reduction at timestep ") + std::to_string(numTS) + ": " + gpu_status_message());
+	if (!m_failed)
+	{
+		m_last_energy[0] = E;
+		m_last_energy[1] = H;
+	}
+	*e = m_last_energy[0];
+	*h = m_last_energy[1];
+}
+
+bool Engine_GPU::DownloadCoefficients(Operator_GPU::CoeffKind kind, float* dst) const
+{
+	if (m_device >= 0 && d_cidx[0] && gpu_set_device(m_device))
+	{
+		// expand the table of the kind's half step: rows of a[3], b[3]
+		const int h = (kind == Operator_GPU::COEFF_VV || kind == Operator_GPU::COEFF_VI) ? 0 : 1;
+		const int col = (kind == Operator_GPU::COEFF_VV || kind == Operator_GPU::COEFF_II) ? 0 : 3;
+		const size_t cells = (size_t)m_grid.nx * m_grid.ny * m_grid.nzp;
+		std::vector<float> rows((size_t)m_coeff.rows[h] * 6);
+		std::vector<unsigned> idx(m_coeff.idx16[h] ? 0 : cells);
+		std::vector<unsigned short> idx16(m_coeff.idx16[h] ? cells : 0);
+		bool ok = gpu_memcpy_d2h(rows.data(), d_ctab[h], rows.size() * sizeof(float), m_stream)
+				  && (m_coeff.idx16[h] ? gpu_memcpy_d2h(idx16.data(), d_cidx[h], cells * sizeof(unsigned short), m_stream)
+									   : gpu_memcpy_d2h(idx.data(), d_cidx[h], cells * sizeof(unsigned), m_stream))
+				  && gpu_stream_sync(m_stream);
+		if (!ok)
+			return false;
+		for (size_t c = 0; c < cells; ++c)
+		{
+			const size_t r = m_coeff.idx16[h] ? idx16[c] : idx[c];
+			if (r >= m_coeff.rows[h])
+				return false;
+			const bool pad = c % m_grid.nzp >= m_grid.nz;	// written as 0, like FlattenCoefficients
+			for (int n = 0; n < 3; ++n)
+				dst[n * cells + c] = pad ? 0.0f : rows[6 * r + col + n];
+		}
+		return true;
+	}
+	if (m_device < 0 || !d_coeff[kind] || !gpu_set_device(m_device))
+		return false;
+	return gpu_memcpy_d2h(dst, d_coeff[kind], gpu_core_array_size(m_grid) * sizeof(float), m_stream)
+		   && gpu_stream_sync(m_stream);
+}
+
+bool Engine_GPU::DownloadFields(float* volt, float* curr) const
+{
+	if (m_device < 0 || !d_volt || !gpu_set_device(m_device))
+		return false;
+	size_t bytes = gpu_core_array_size(m_grid) * sizeof(float);
+	return gpu_memcpy_d2h(volt, d_volt, bytes, m_stream) && gpu_memcpy_d2h(curr, d_curr, bytes, m_stream)
+		   && gpu_stream_sync(m_stream);
+}

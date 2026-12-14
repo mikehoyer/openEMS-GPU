@@ -22,6 +22,12 @@ PROJECT(openEMS CXX C)
 # Flushing denormals to zero drops the lowest bits of a decaying field.
 OPTION(ENABLE_FLUSH_TO_ZERO "Flush denormal floating point values to zero in the engines" ON)
 
+# GPU engine (--engine=gpu), see FDTD/gpu. Needs CMake 3.21 and ROCm (HIP) or
+# CUDA; with HIP set CMAKE_HIP_COMPILER and CMAKE_HIP_ARCHITECTURES.
+OPTION(ENABLE_GPU "Build the GPU FDTD engine (--engine=gpu)" OFF)
+SET(GPU_BACKEND HIP CACHE STRING "GPU backend: HIP or CUDA")
+OPTION(GPU_HIP_USE_HIPCC "Compile the HIP kernels with hipcc instead of CMake's HIP language" OFF)
+
 # Floating-point contraction fuses a multiply and an add into an FMA, which
 # rounds once instead of twice, so the result depends on where the compiler
 # chose to contract. Debug builds turn it off, they are not built for speed.
@@ -46,6 +52,21 @@ ENDIF()
 IF(NOT ENABLE_FLUSH_TO_ZERO)
   message(STATUS "Flush-to-zero disabled, the engines keep denormal values")
   ADD_DEFINITIONS( -DOPENEMS_NO_FLUSH_TO_ZERO )
+ENDIF()
+
+IF(ENABLE_GPU)
+  IF(CMAKE_VERSION VERSION_LESS 3.21)
+    message(FATAL_ERROR "ENABLE_GPU needs CMake 3.21 or newer")
+  ENDIF()
+  cmake_policy(SET CMP0104 NEW)   # CUDA_ARCHITECTURES
+  cmake_policy(SET CMP0119 NEW)   # LANGUAGE source property compiles .cu as HIP
+  IF(GPU_BACKEND STREQUAL "CUDA" AND NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
+    SET(CMAKE_CUDA_ARCHITECTURES 120)
+  ENDIF()
+  IF(NOT (GPU_BACKEND STREQUAL "HIP" AND GPU_HIP_USE_HIPCC))
+    enable_language(${GPU_BACKEND})
+  ENDIF()
+  message(STATUS "GPU engine enabled, backend ${GPU_BACKEND}")
 ENDIF()
 
 # add git revision
@@ -180,6 +201,9 @@ ADD_SUBDIRECTORY( tools )
 ADD_SUBDIRECTORY( FDTD )
 ADD_SUBDIRECTORY( FDTD/extensions )
 ADD_SUBDIRECTORY( Common )
+IF(ENABLE_GPU)
+  ADD_SUBDIRECTORY( FDTD/gpu )
+ENDIF()
 
 INCLUDE_DIRECTORIES( ${openEMS_SOURCE_DIR} )    #find tools
 
@@ -197,6 +221,18 @@ TARGET_LINK_LIBRARIES( openEMS
   ${Boost_LIBRARIES}
   ${vtk_LIBS}
 )
+
+IF(ENABLE_GPU)
+  # Device code stays in the static kernel library; libopenEMS is linked by
+  # the C++ compiler as without the GPU engine. A private link: the keyword
+  # form of TARGET_LINK_LIBRARIES cannot be mixed with the plain one above.
+  set_property( TARGET openEMS APPEND PROPERTY LINK_LIBRARIES openEMS_gpu_kernels )
+  target_compile_definitions( openEMS PRIVATE OPENEMS_WITH_GPU )
+  set_target_properties( openEMS PROPERTIES LINKER_LANGUAGE CXX )
+  enable_testing()
+  ADD_SUBDIRECTORY( tests/gpu/unit )
+  ADD_SUBDIRECTORY( tests/gpu/bench )
+ENDIF()
 
 if (WIN32)
     # make sure "BUILD_OPENEMS_LIB" is only set for openEMS (dll) not openEMS_bin (exe)

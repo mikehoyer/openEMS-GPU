@@ -1,0 +1,19 @@
+# python/Tests scripts that cannot pass under OPENEMS_ENGINE=gpu, for
+# tests/gpu/run_python_suite_gpu.sh. Every other script there must pass.
+#
+# <script> | <kind> | <text the run's output must contain> | <why>
+#
+# refused: SetupFDTD returns 4 and the script exits with code 4 (the engine
+#          came from OPENEMS_ENGINE), within 30 s, printing 'not supported
+#          by the GPU engine' and the text in the third column.
+# broken:  fails before its first Run() on every engine; checked on the GPU
+#          and the multithreaded engine, which must fail the same way.
+
+PlaneWave_TFSF                   | refused | (TFSF)                    | TFSF plane-wave excitation
+SteadyState                      | refused | (steady state)            | periodic excitation with steady-state detection
+Cylindrical_Cavity               | refused | cylindrical coordinates   | cylindrical coordinates
+Debye_Water                      | refused | (Debye)                   | Debye material
+Dispersive_Materials             | refused | (Debye)                   | its first three runs (empty, Drude, Lorentz) run on the GPU, the fourth is Debye
+MSL_With_Local_Absorbers         | refused | (AbsorbingBC)             | AbsorbingBC sheets
+Rect_Waveguide_W_Local_Absorbers | refused | (AbsorbingBC)             | AbsorbingBC sheets
+Debye_Substrate                  | broken  | object of type 'numpy.float64' has no len() | CSXCAD's SetDispersiveMaterialProperty rejects numpy floats

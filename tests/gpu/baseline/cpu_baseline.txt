@@ -1,0 +1,32 @@
+date: 2026-10-03T00:01:50
+host: AMD Ryzen Threadripper 3960X 24-Core Processor, 48 logical CPUs
+openEMS: 0.37.0rc3.post1.dev31+g6761a36e2
+model: bench_box.py, engine multithreaded, NrTS 2000, EndCriteria 0, PML_8 on all faces, lumped port + PEC dipole + dielectric slab, uniform 1.0 mm mesh
+command: bench_box.py baseline --mcells 2 12 --threads 16 24 48 --repeat 2 --log-dir <scratch> --out tests/gpu/baseline/cpu_baseline.txt
+
+size  cells     threads MC/s    loop_s   setup_s  other_s  peakRSS_MB bg_cores
+2M    1999620   16      116.3   34.39    6.95     7.01     322        17.9
+2M    1999620   16      114.6   34.89    6.88     6.94     323        18.2
+2M    1999620   24      86.9    46.01    7.80     7.87     324        19.8
+2M    1999620   24      83.1    48.11    6.48     6.55     323        19.6
+2M    1999620   48      54.8    72.95    6.57     6.64     324        18.8
+2M    1999620   48      56.5    70.75    7.59     7.66     324        18.8
+12M   12033200  16      185.6   129.69   39.64    40.03    1410       17.4
+12M   12033200  16      185.6   129.64   39.44    39.92    1410       17.5
+12M   12033200  24      205.5   117.13   36.44    36.92    1411       14.7
+12M   12033200  24      197.9   121.58   37.22    37.64    1410       14.9
+12M   12033200  48      170.9   140.80   39.51    39.92    1410       16.0
+12M   12033200  48      188.0   128.00   32.96    33.37    1411       12.7
+
+MC/s, loop_s: openEMS "Time for N iterations" (time loop only).
+setup_s: openEMS "Creation time for operator" (CalcECOperator, compression,
+         extension setup, excitation).
+other_s: Run() wall time minus loop_s (setup_s plus engine creation,
+         processing init and teardown).
+peakRSS_MB: ru_maxrss of the run process.
+bg_cores: average CPU cores busy with other work during the run
+          (system busy time minus this run's own CPU time, over wall time).
+Note: taken while background workloads kept 13-20 cores busy, so these are
+loaded-machine numbers; an idle machine will be faster. Best MT throughput
+here: 2M 116 MC/s (16 threads), 12M 205 MC/s (24 threads). Setup at 12M is
+33-40 s.

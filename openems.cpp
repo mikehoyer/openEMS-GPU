@@ -19,6 +19,8 @@
 #include <iomanip>
 #include <iostream>
 #include <fstream>
+#include <stdexcept>
+#include <cstdlib>
 #include "tools/signal.h"
 #include "tools/useful.h"
 #include "FDTD/operator_cylinder.h"
@@ -48,6 +50,12 @@
 #include <hdf5.h>            // only for H5get_libversion()
 #include <boost/version.hpp> // only for BOOST_LIB_VERSION
 #include <vtkVersion.h>
+#ifdef OPENEMS_WITH_GPU
+#include "FDTD/gpu/gpu_backend.h"
+#include "FDTD/gpu/operator_gpu.h"
+#include "FDTD/gpu/engine_interface_gpu.h"
+#include "FDTD/gpu/processfields_fd_gpu.h"
+#endif
 
 //external libs
 #include "tinyxml.h"
@@ -134,6 +142,14 @@ void openEMS::Reset()
 
 void openEMS::collectCommandLineArguments()
 {
+	// OPENEMS_ENGINE and OPENEMS_GPU_DEVICE are the defaults of --engine and
+	// --gpu-device, so an unmodified script or XML file can run on another
+	// engine; an explicit option still wins.
+	const char* env = getenv("OPENEMS_ENGINE");
+	const std::string engine_default = (env && *env) ? env : "fastest";
+	env = getenv("OPENEMS_GPU_DEVICE");
+	const std::string gpu_device_default = (env && *env) ? env : "auto";
+
 	po::options_description optdesc("Options");
 	optdesc.add_options()
 		(
@@ -221,9 +237,11 @@ void openEMS::collectCommandLineArguments()
 		)
 		(
 			"engine",
-			po::value<std::string>()->default_value("fastest")->notifier(
-				[&](std::string val)
+			po::value<std::string>()->default_value(engine_default)->notifier(
+				[&, engine_default](std::string val)
 				{
+					const bool from_env = (val == engine_default) && (val != "fastest")
+						&& g_settings.getOption("engine").defaulted();
 					if (val == "fastest")
 					{
 						// default, don't show console output
@@ -249,6 +267,21 @@ void openEMS::collectCommandLineArguments()
 						cout << "openEMS - enabled multithreading" << endl;
 						m_engine = EngineType_Multithreaded;
 					}
+					else if (val == "gpu")
+					{
+#ifdef OPENEMS_WITH_GPU
+						cout << "openEMS - enabled GPU engine" << endl;
+						m_engine = EngineType_GPU;
+#else
+						throw std::invalid_argument(std::string(from_env ? "OPENEMS_ENGINE=gpu" : "--engine=gpu")
+							+ ": openEMS was built without GPU support (configure with -DENABLE_GPU=ON)");
+#endif
+					}
+					else if (from_env) // an unknown --engine value is ignored, but a typo here would go unnoticed
+						throw std::invalid_argument("OPENEMS_ENGINE=" + val + ": unknown engine "
+							"(fastest, basic, sse, sse-compressed, multithreaded or gpu)");
+					if (from_env)
+						cout << "openEMS - engine '" << val << "' set by OPENEMS_ENGINE" << endl;
 				}
 			),
 		    "Choose engine type \n\n"
@@ -259,6 +292,15 @@ void openEMS::collectCommandLineArguments()
 			"operator + sse vector extensions\n"
 			"  multithreaded: \tengine using compressed "
 			"operator + sse vector extensions + multithreading\n"
+			"  gpu: \tGPU engine (builds with -DENABLE_GPU=ON only)\n"
+			"The environment variable OPENEMS_ENGINE replaces the default.\n"
+		)
+		(
+			"gpu-device",
+			po::value<std::string>()->default_value(gpu_device_default),
+			"GPU for --engine=gpu: a device index, pci:BB[:DD], or auto "
+			"(the first GPU that drives no display); the environment "
+			"variable OPENEMS_GPU_DEVICE replaces the default"
 		)
 		(
 			"numThreads",
@@ -375,6 +417,10 @@ string openEMS::GetExtLibsInfo(string prefix)
 	str << prefix << "\t" << "vtk -- Version: " << vtkVersion::GetVTKMajorVersion() << "." << vtkVersion::GetVTKMinorVersion() << "." << vtkVersion::GetVTKBuildVersion() << endl;
 	str << prefix << "\t" << "       compiled against: " << VTK_VERSION << endl;
 
+#ifdef OPENEMS_WITH_GPU
+	str << prefix << "\t" << "gpu -- " << gpu_backend_info() << endl;
+#endif
+
 	return str.str();
 }
 
@@ -482,6 +528,12 @@ Engine_Interface_FDTD* openEMS::NewEngineInterface(int multigridlevel)
 	Operator_Cylinder* op_cyl = dynamic_cast<Operator_Cylinder*>(FDTD_Op);
 	if (op_cyl)
 		return new Engine_Interface_Cylindrical_FDTD(op_cyl);
+#ifdef OPENEMS_WITH_GPU
+	// before Operator_sse, which Operator_GPU also is
+	Operator_GPU* op_gpu = dynamic_cast<Operator_GPU*>(FDTD_Op);
+	if (op_gpu)
+		return new Engine_Interface_GPU(op_gpu);
+#endif
 	Operator_sse* op_sse = dynamic_cast<Operator_sse*>(FDTD_Op);
 	if (op_sse)
 		return new Engine_Interface_SSE_FDTD(op_sse);
@@ -647,7 +699,15 @@ bool openEMS::SetupProcessing()
 					if ((db->GetDumpType()>=0) && (db->GetDumpType()<=5))
 						ProcField = new ProcessFieldsTD(NewEngineInterface(db->GetMultiGridLevel()));
 					else if ((db->GetDumpType()>=10) && (db->GetDumpType()<=15))
+					{
+#ifdef OPENEMS_WITH_GPU
+						// accumulates E/H dumps on the device, the rest as ProcessFieldsFD
+						if (m_engine==EngineType_GPU)
+							ProcField = new ProcessFieldsFD_GPU(NewEngineInterface(db->GetMultiGridLevel()));
+						else
+#endif
 						ProcField = new ProcessFieldsFD(NewEngineInterface(db->GetMultiGridLevel()));
+					}
 					else if ( ((db->GetDumpType()>=20) && (db->GetDumpType()<=22)) || (db->GetDumpType()==29) )
 					{
 						ProcessFieldsSAR* procSAR = new ProcessFieldsSAR(NewEngineInterface(db->GetMultiGridLevel()));
@@ -800,6 +860,12 @@ bool openEMS::SetupOperator()
 	{
 		FDTD_Op = Operator_Multithread::New(m_engine_numThreads);
 	}
+#ifdef OPENEMS_WITH_GPU
+	else if (m_engine == EngineType_GPU)
+	{
+		FDTD_Op = Operator_GPU::New(m_engine_numThreads);
+	}
+#endif
 	else
 	{
 		FDTD_Op = Operator::New();
@@ -1209,6 +1275,16 @@ int openEMS::SetupFDTD()
 	if (m_debugCSX)
 		m_CSX->Write2XML("debugCSX.xml");
 
+#ifdef OPENEMS_WITH_GPU
+	if (CylinderCoords && (m_engine==EngineType_GPU))
+	{
+		cerr << "openEMS::SetupFDTD: Error: not supported by the GPU engine: cylindrical coordinates; "
+			 << "run this model with a CPU engine (--engine=multithreaded)" << endl;
+		Signal::SetupHandlerForSIGINT(SIGNAL_ORIGINAL);
+		return 4;
+	}
+#endif
+
 	//*************** setup operator ************//
 	if (SetupOperator()==false)
 	{
@@ -1367,6 +1443,11 @@ int openEMS::SetupFDTD()
 
 	//create FDTD engine
 	FDTD_Eng = FDTD_Op->CreateEngine();
+	if (FDTD_Eng==NULL) // the engine has said why (only the GPU engine can refuse a model)
+	{
+		Signal::SetupHandlerForSIGINT(SIGNAL_ORIGINAL);
+		return 4;
+	}
 
 	if (Op_Ext_SSD)
 	{
@@ -1485,9 +1566,15 @@ void openEMS::RunFDTD()
 	PA->PreProcess();
 	int step=PA->Process();
 	if ((step<0) || (step>(int)NrTS)) step=NrTS;
+	bool engineOK = true;
 	while ((FDTD_Eng->GetNumberOfTimesteps()<NrTS) && (change>endCrit) && !CheckAbortCond())
 	{
-		FDTD_Eng->IterateTS(step);
+		if (!FDTD_Eng->IterateTS(step)) // only the GPU engine can fail here, and has said why
+		{
+			cerr << "RunFDTD: Error: the engine failed, stopping after " << FDTD_Eng->GetNumberOfTimesteps() << " timesteps" << endl;
+			engineOK = false;
+			break;
+		}
 		step=PA->Process();
 
 		if (Eng_Ext_SSD)
@@ -1538,7 +1625,9 @@ void openEMS::RunFDTD()
 			FDTD_Eng->NextInterval(speed);
 		}
 	}
-	if ((change>endCrit) && (FDTD_Op->GetExcitationSignal()->GetExciteType()==0))
+	if (!engineOK)
+		cerr << "RunFDTD: Error: the simulation did not complete, its results are incomplete" << endl;
+	else if ((change>endCrit) && (FDTD_Op->GetExcitationSignal()->GetExciteType()==0))
 		cerr << "RunFDTD: Warning: Max. number of timesteps was reached before the end-criteria of -" << fabs(10.0*log10(endCrit)) << "dB was reached... " << endl << \
 				"\tYou may want to choose a higher number of max. timesteps... " << endl;
 	else if (FDTD_Op->GetExcitationSignal()->GetExciteType()==0)

@@ -1,0 +1,127 @@
+AMD Radeon RX 7900 XTX (gfx1100), HIP / ROCm 7.2.4
+==================================================
+host: AMD Ryzen Threadripper 3960X 24-Core Processor (48 logical CPUs), 125 GiB RAM
+GPU:  AMD Radeon RX 7900 XTX (gfx1100, 960 GB/s peak, 96 MiB Infinity Cache), ROCm 7.2.4
+commands:
+     test_user_scale.py --model user_pcb_12M --gpu-device 1 --threads 24 --ref-cache DIR
+     bench_box.py run --mcells 12 --engine gpu --nrts 3000
+
+Models
+------
+user_pcb_12M       tests/gpu/models/user_pcb_12M.py: 389x309x101 = 12,140,301 cells, timestep
+                   8.836e-13 s, Nyquist 462. Conducting-sheet copper (Lorentz ADE, 2 orders),
+                   two MSL ports, a lumped port, a series RLC, a shunt R and a shunt C, PML_8,
+                   an NF2FF box recording 5 frequencies in the frequency domain (12 device dumps).
+bench_box 12M      tests/gpu/models/bench_box.py: 251x251x191 = 12,033,191 cells, uniform 1 mm
+                   mesh, PML_8 on all six faces, lumped port + PEC dipole + dielectric slab
+                   (optional 5-frequency NF2FF box).
+
+Validation: multithreaded CPU engine (24 threads) against the GPU engine
+------------------------------------------------------------------------
+check    model              result
+bitwise  user_pcb_12M       IDENTICAL at 3000 steps: 28 files, 96 HDF5 datasets (the FD NF2FF
+                            faces) in 12 files, 11 post-processed results (S11/S21/S31, Zin,
+                            probe spectra, NF2FF E_norm/Dmax/Prad at 5 frequencies)
+long     user_pcb_12M       IDENTICAL at 100,000 steps: 28 files, 96 HDF5 datasets, the same 11
+                            post-processed results (S-parameters bitwise); physics on both runs:
+                            passive (max sum |S|^2 0.631), S11 -5.8 dB and S21 -5.19 dB at
+                            978 MHz (a loaded line), Dmax 2.59
+endcrit  user_pcb_12M       --exact-endcriteria at 1e-5, interval 462 steps: both engines stop
+                            at 12,936 (-52.86 / -52.82 dB); every output IDENTICAL
+zoo      all 32 cases       IDENTICAL across footprint/full mirror, arrays/compressed coeffs,
+                            device/host FD dumps, and split/fused E+H stepping
+
+Throughput and device memory progression (RX 7900 XTX, GPU only, --verbose=1)
+-----------------------------------------------------------------------------
+Gcell/s: openEMS "Speed" (cells x steps / time-loop seconds, probes and dumps included).
+VRAM: rise of the card's mem_info_vram_used while the run is up (HIP runtime included,
+about 250-280 MB per process); engine: the engine's 'device memory' line plus FD dumps.
+Limit: 1.5 GB + 13 MB per FD frequency (1565 MB for user_pcb_12M).
+
+model                  stage                        Gcell/s  VRAM MB  engine MB  notes
+user_pcb_12M           padded z (101->128), arrays  3.563    1852.6   -          initial port
+user_pcb_12M           unpadded z, arrays           4.437    1613.6   1325.1     unpadded z rows
+user_pcb_12M           + compressed UPML, arrays    5.004    1403.5   1121.9     compressed UPML
+user_pcb_12M           + compressed core (split)    7.513     868.7    589.2     28.8k + 30.8k sets, 16-bit
+user_pcb_12M           + fused E+H + 16-bit UPML    8.605    1189.7    906.9     engine 765.6 + FD 141.3 MB
+bench_box 12M          unpadded z, arrays           4.649     -        -         251x251x191, PML_8
+bench_box 12M          + compressed UPML, arrays    5.181     -        -         same
+bench_box 12M          + compressed core (split)    8.272     -        411.2     560 + 734 sets, 16-bit
+bench_box 12M          + fused E+H + 16-bit UPML    9.496     -        731.8     no NF2FF (9.416 with 5-freq NF2FF)
+
+Speedup over CPU multithreaded (24 threads, Threadripper 3960X)
+---------------------------------------------------------------
+user_pcb_12M:  8605 / 249.2 MC/s (100k-step MT) = 34.5x on the time loop
+bench_box 12M: 9496 / 205.5 MC/s (cpu_baseline) = 46.2x on the time loop
+
+Core kernels alone (bench_core, RX 7900 XTX, gfx1100)
+-----------------------------------------------------
+stream kernel with the core's traffic, no neighbours (--stream): 794.7 GB/s = 6.62 Gcell/s at
+  120 B per cell-step (peak 960 GB/s)
+
+Split core (16x4) vs Fused 2.5D X-marching E+H (64x4, PX=3):
+grid          table      PML     split Gcell/s   fused Gcell/s   gain
+251x251x191   4571       none     9.77           14.54           +48.8 %
+251x251x191   4571       PML_8    8.41            9.85           +17.1 %
+256x256x192   4571       none     9.77           13.83           +41.6 %
+256x256x192   4571       PML_8    8.44            9.91           +17.4 %
+389x309x101   30000      PML_8    7.24            9.37           +29.4 %
+251x251x191   arrays     PML_8    4.88            5.50           +12.7 %
+130x335x245   1500000    PML_8    6.77            5.85           auto selects split (>512k rows)
+
+Split compressed core, no PML, rows per half step and order (--table ROWS --order, 32x8):
+  rows      4096   1 M    1.5 M  2 M    4 M    | arrays
+  linear    9.79   8.61   8.04   6.41   5.87   | 6.09
+  random    9.56   6.54   6.20   5.89   3.79   | 6.09
+
+Launch shape sweep (split kernel, --pml 8 --table 4571 --sweep, Gcell/s):
+grid           16x4   16x8   16x16  32x2   32x4   32x8   64x1   64x2   64x4   128x1  128x2  256x1
+251x251x191    8.32   8.28   8.25   8.29   8.26   8.24   8.19   8.27   8.25   7.62   7.60   7.70
+389x309x101    7.99   7.88   7.83   7.54   7.53   7.54   7.13   7.08   7.11   7.05   7.08   6.88
+130x335x245    8.08   8.05   7.99   8.16   8.13   8.10   8.16   8.13   8.14   8.07   8.07   8.13
+Chosen for gfx1100 split kernels: 16x4, 2 M rows (1u << 21).
+
+NVIDIA GeForce RTX 5060 Ti 16 GB (sm_120), CUDA 13.4
+====================================================
+date: 2026-10-04
+host: Intel Xeon E-2174G (4 cores, 8 threads), 62 GiB RAM, Fedora 44, gcc 16.2
+GPU:  NVIDIA GeForce RTX 5060 Ti 16 GB (sm_120, 36 SMs, 32 MB L2, 448 GB/s peak), driver 595.80
+CUDA: toolkit 13.4 (runtime 13040), nvcc flags
+      -O3 --fmad=false -prec-div=true -prec-sqrt=true -ftz=true -arch=sm_120
+command:
+      tests/gpu/run_gpu_checks.sh --gpu-device 0 --out ~/gpu-checks  (all steps PASS)
+
+Validation
+----------
+kernels   ctest 14/14: the 10 kernel tests against ref_fdtd.h, test_flatten(_models),
+          test_energy_model(s); test_backend: contraction off, flush-to-zero on
+zoo       compare.py --cmp gpu --all --mirror footprint full: 32/32 IDENTICAL in each mode
+coeff     the same with OPENEMS_GPU_COEFF=arrays and =compressed: 32/32 IDENTICAL each
+fd        FD dumps on the device and on the host: 4/4 IDENTICAL
+endcrit   --exact-endcriteria: GPU, basic and multithreaded all stop at 1210
+engine, mirror, testfd, pysuite: PASS (pysuite 13 passed; the refusals of expected_fail.txt)
+
+Throughput and device memory (GPU only, split core before fused E+H)
+--------------------------------------------------------------------
+model              Gcell/s  VRAM MB  engine MB  notes
+user_pcb_12M       3.088    771.8    589.2      20,000 steps, 32x4; engine 447.8 + FD dumps 141.3;
+                                                compressed 28,841 + 30,821 sets, 16-bit
+bench_box 12M      3.706    -        -          2000 steps (mirror step)
+bench_box 12M      3.644    -        -          2000 steps with an NF2FF box, 12 FD dumps (testfd)
+
+Core kernels alone (bench_core, 251x251x191 = 12.0 M cells, split core)
+-----------------------------------------------------------------------
+stream kernel with the core's traffic (--stream): 408.0 GB/s = 3.40 Gcell/s at 120 B per
+  cell-step (peak 448 GB/s)
+arrays, no PML (32x8): 3.40 Gcell/s, 408.4 GB/s: at the stream kernel
+compressed, PML_8, 4571 rows (32x4): 3.70 Gcell/s, 88.3 B per cell-step, 326.3 GB/s effective
+compressed, no PML, rows per half step and order (--table ROWS --order, 32x8):
+  rows      64 K   256 K  512 K  1 M    1.5 M  2 M    4 M    | arrays
+  linear    4.90   4.60   4.52   3.17   3.17   3.17   3.17   | 3.40
+  random    3.91   3.74   3.66   2.55   1.59   1.41   1.24   | 3.40
+  (64 K rows with 16-bit indices, the rest 32-bit)
+
+Launch shape sweep (split kernel, --pml 8 --table 4571 --sweep, Gcell/s):
+grid           16x4   16x8   16x16  32x2   32x4   32x8   64x1   64x2   64x4   128x1  128x2  256x1
+251x251x191    3.17   3.19   3.18   3.69   3.70   3.66   3.69   3.69   3.66   3.66   3.56   3.61
+Chosen for sm_120 split kernels: 32x4, 512 K rows (1u << 19).

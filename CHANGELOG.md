@@ -85,6 +85,41 @@ number moved up and patch releases now have somewhere to go.
   Nyquist period instead of every few seconds of wall-clock time. The run
   then stops at the same timestep regardless of machine speed and load, at
   the cost of performance — mainly useful for engine or code verification.
+- **GPU engine** (`--engine=gpu`, Python `engine='gpu'`), built with
+  `-DENABLE_GPU=ON` for AMD (HIP) or NVIDIA (CUDA) GPUs. It reuses the CPU
+  operator and gives results bit-identical to the multi-threaded engine:
+  excitations, PML and Mur boundaries, lumped ports and RLC elements,
+  electric Drude/Lorentz materials, conducting sheets, the energy end
+  criteria, and all probes and dumps, with frequency-domain E/H dumps (NF2FF
+  boxes) accumulated on the GPU. `--gpu-device` (Python `gpu_device`) picks
+  the card by index or `pci:BB[:DD]`; the default `auto` skips cards that
+  drive a display. A model with an unsupported feature (TFSF, Debye, mu
+  dispersion, sinusoidal excitation, `AddAbsorbingBC`, cylindrical
+  coordinates) is refused at setup with error code 4, naming the feature; a
+  build without the GPU engine rejects `engine='gpu'` with `ValueError`.
+  The coefficients are kept on the GPU as per-cell indices into tables of
+  the distinct sets where that pays (most models, using 16-bit indices for
+  both core and UPML tables up to 65,536 rows), which cuts coefficient memory
+  by up to 90 %. Fused 2.5D X-marching E+H stepping with sparse dirty-H-cell
+  patch-up after `Apply2Voltages` further reduces core field traffic from 76
+  to 52 B/cell-step (+15–17 % on full 12 M-cell PML_8 simulations, up to
+  +49 % on PML-free grids), reaching 8.6 Gcell/s on `user_pcb_12M` and
+  9.5 Gcell/s on 12 M-cell `bench_box` on an RX 7900 XTX.
+  The environment variables `OPENEMS_GPU_MIRROR` (`footprint`/`full`),
+  `OPENEMS_GPU_FD` (`device`/`host`), `OPENEMS_GPU_COEFF`
+  (`auto`/`arrays`/`compressed`) and `OPENEMS_GPU_FUSED` (`auto`/`on`/`off`)
+  control the host mirror, the FD-dump path, the coefficient storage and
+  fused stepping, for diagnosis. The CUDA build (CUDA 12.8 or newer for
+  RTX 50xx, sm_120) was verified on an RTX 5060 Ti (CUDA 13.4, driver
+  595.80): every check of `tests/gpu/nvidia_runbook.md` passes, the model zoo
+  is bitwise identical to the multithreaded engine, and `user_pcb_12M` runs
+  at 3.1 Gcell/s with the sm_120 launch-table entry.
+- **`OPENEMS_ENGINE` and `OPENEMS_GPU_DEVICE` environment variables**, the
+  defaults of `--engine` and `--gpu-device`, so an unmodified script runs on
+  another engine: `OPENEMS_ENGINE=gpu python3 script.py`. An explicit option
+  still wins, and with the variable unset nothing changes. When the engine
+  came from `OPENEMS_ENGINE` and refuses the model, Python's `Run()` exits
+  the script with the setup error code instead of returning it.
 
 ### Changed
 
@@ -199,6 +234,11 @@ number moved up and patch releases now have somewhere to go.
   `update_openEMS.sh` were removed.
 - CI covers Linux, macOS, FreeBSD and Windows, and compiles with warnings
   enabled.
+- `ENABLE_GPU` (default `OFF`) builds the GPU engine; it needs CMake 3.21 and
+  ROCm (`GPU_BACKEND=HIP`, with `CMAKE_HIP_COMPILER` and
+  `CMAKE_HIP_ARCHITECTURES`) or the CUDA toolkit (`GPU_BACKEND=CUDA`,
+  `CMAKE_CUDA_ARCHITECTURES`, default 120). With it off, no GPU code or
+  dependency is built.
 
 ### Upgrade notes
 

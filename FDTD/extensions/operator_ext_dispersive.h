@@ -26,6 +26,7 @@
 class Operator_Ext_Dispersive : public Operator_Extension
 {
 	friend class Engine_Ext_Dispersive;
+	friend class Engine_GPU_Ext_Dispersive;
 public:
 	virtual ~Operator_Ext_Dispersive();
 
